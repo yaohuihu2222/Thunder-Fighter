@@ -25,6 +25,12 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "flash.h"
+#include "game.h"
+#include "keypad.h"
+#include "matrix.h"
+#include "protocol.h"
+#include "uart.h"
 
 /* USER CODE END Includes */
 
@@ -35,6 +41,19 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define GAME_STEP_MS             5u
+#define STATE_INTERVAL_MS        50u
+#define FLASH_RETRY_MS           1000u
+#define MATRIX_RETRY_MS          100u
+#define RX_BYTES_PER_LOOP        64u
+#define TX_REPLY_SLOTS           2u
+#define PROTO_WIRE_TYPE_INDEX    2u
+#define PROTO_WIRE_SEQ_INDEX     3u
+#define PROTO_WIRE_PAYLOAD_INDEX 5u
+
+#if MATRIX_WIDTH != GAME_W || MATRIX_HEIGHT != GAME_H
+#error "The matrix and game frame dimensions must match."
+#endif
 
 /* USER CODE END PD */
 
@@ -46,6 +65,13 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
+static GameContext_t game;
+static ProtoParser_t parser;
+static uint32_t last_game_tick;
+static uint32_t last_state_tx;
+static uint32_t last_flash_attempt;
+static uint32_t last_matrix_attempt;
+static bool matrix_ready;
 
 /* USER CODE END PV */
 
@@ -57,6 +83,98 @@ void SystemClock_Config(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+static bool App_SaveFlash(void)
+{
+    uint8_t data[FLASH_DATA_SIZE];
+
+    if (!Game_ConsumeFlashDirty(&game)) {
+        return true;
+    }
+
+    last_flash_attempt = HAL_GetTick();
+    Game_ExportFlashData(&game, data);
+    if (Flash_Write(data)) {
+        return true;
+    }
+
+    game.flash_dirty = true;
+    return false;
+}
+
+static void App_QueueReply(const uint8_t *frame, uint16_t length, void *user_data)
+{
+    const uint8_t *ack = &frame[PROTO_WIRE_PAYLOAD_INDEX];
+    (void)user_data;
+
+    if (length == PROTO_OVERHEAD + PROTO_ACK_PAYLOAD_LEN &&
+        frame[PROTO_WIRE_TYPE_INDEX] == PROTO_TYPE_ACK &&
+        ack[0] == PROTO_TYPE_LEVEL_CFG && ack[2] == PROTO_ACK_OK &&
+        (parser.payload[0] & 0x7Fu) < GAME_CUSTOM_SLOTS && !App_SaveFlash()) {
+        uint8_t payload[PROTO_ACK_PAYLOAD_LEN] = {ack[0], ack[1], PROTO_ACK_FLASH_ERR};
+        uint8_t error_frame[PROTO_OVERHEAD + PROTO_ACK_PAYLOAD_LEN];
+        uint16_t error_length = Proto_PackFrame(PROTO_TYPE_ACK, frame[PROTO_WIRE_SEQ_INDEX],
+                                               payload, sizeof(payload),
+                                               error_frame, sizeof(error_frame));
+        Uart_QueueTx(error_frame, error_length);
+        return;
+    }
+
+    Uart_QueueTx(frame, length);
+}
+
+static void App_ProcessRx(void)
+{
+    uint8_t byte;
+
+    if (Uart_TakeRxFault()) {
+        parser.state = PARSE_SOF0;
+        parser.pc_key_mask = 0u;
+    }
+
+    /* A single request can generate an ACK and one additional reply. */
+    for (uint8_t count = 0u; count < RX_BYTES_PER_LOOP &&
+                             Uart_TxFreeSlots() >= TX_REPLY_SLOTS &&
+                             Uart_ReadByte(&byte); ++count) {
+        Proto_FeedBytes(&parser, &byte, 1u, HAL_GetTick(), &game, App_QueueReply, NULL);
+    }
+}
+
+static void App_SendUpdates(uint32_t now)
+{
+    uint8_t frame[PROTO_MAX_FRAME_LEN];
+    uint16_t length;
+    LevelResult_t result;
+
+    if (Uart_TxFreeSlots() != 0u && Game_PopLevelResult(&game, &result)) {
+        length = Proto_PackResultFrame(&result, parser.tx_seq, frame, sizeof(frame));
+        if (Uart_QueueTx(frame, length)) {
+            ++parser.tx_seq;
+        }
+    }
+
+    if (now - last_state_tx >= STATE_INTERVAL_MS && Uart_TxFreeSlots() > TX_REPLY_SLOTS) {
+        length = Proto_PackStateFrame(&game, parser.tx_seq, frame, sizeof(frame));
+        if (Uart_QueueTx(frame, length)) {
+            ++parser.tx_seq;
+            last_state_tx = now;
+        }
+    }
+}
+
+static void App_UpdateDisplay(uint32_t now)
+{
+    if (!matrix_ready && now - last_matrix_attempt >= MATRIX_RETRY_MS) {
+        last_matrix_attempt = now;
+        matrix_ready = Matrix_Init();
+        if (matrix_ready) {
+            Matrix_LoadFrame(Game_GetGrayBuffer(&game));
+        }
+    }
+
+    if (matrix_ready && !Matrix_Refresh()) {
+        matrix_ready = false;
+    }
+}
 
 /* USER CODE END 0 */
 
@@ -93,6 +211,19 @@ int main(void)
   MX_SPI1_Init();
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
+  uint8_t saved_game[FLASH_DATA_SIZE];
+
+  Game_Init(&game, HAL_GetUIDw0() ^ HAL_GetTick());
+  if (Flash_Read(saved_game)) {
+    Game_LoadFlashData(&game, saved_game);
+  }
+  Proto_Init(&parser);
+  last_game_tick = HAL_GetTick();
+  last_state_tx = last_game_tick - STATE_INTERVAL_MS;
+  last_flash_attempt = last_game_tick - FLASH_RETRY_MS;
+  last_matrix_attempt = last_game_tick - MATRIX_RETRY_MS;
+  Keypad_Init(last_game_tick);
+  Uart_Init();
 
   /* USER CODE END 2 */
 
@@ -103,6 +234,26 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    uint32_t now;
+
+    Uart_Service();
+    App_ProcessRx();
+
+    now = HAL_GetTick();
+    Keypad_Poll(now);
+    Proto_TickTimeout(&parser, now);
+    if (now - last_game_tick >= GAME_STEP_MS) {
+      Game_Tick(&game, now - last_game_tick, Keypad_GetMask(), Proto_GetPcKeyMask(&parser));
+      last_game_tick = now;
+      Matrix_LoadFrame(Game_GetGrayBuffer(&game));
+    }
+
+    App_UpdateDisplay(now);
+    App_SendUpdates(now);
+    Uart_Service();
+    if (now - last_flash_attempt >= FLASH_RETRY_MS) {
+      App_SaveFlash();
+    }
   }
   /* USER CODE END 3 */
 }

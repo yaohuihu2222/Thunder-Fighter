@@ -1,0 +1,12 @@
+; STM32F103C8T6: Page 63 (0x0800FC00-0x0800FFFF) stores game data.
+LR_IROM1 0x08000000 0x0000FC00 {
+  ER_IROM1 0x08000000 0x0000FC00 {
+    *.o (RESET, +First)
+    *(InRoot$$Sections)
+    .ANY (+RO)
+    .ANY (+XO)
+  }
+  RW_IRAM1 0x20000000 0x00005000 {
+    .ANY (+RW +ZI)
+  }
+}
