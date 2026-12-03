@@ -9,6 +9,11 @@
 #define GAME_MAX_BULLETS         24u
 #define GAME_BUILTIN_LEVELS      3u
 #define GAME_CUSTOM_SLOTS        3u
+#define GAME_LEVEL_RAM_PRESET    7u
+#define GAME_LEVEL_ENDLESS       8u
+
+#define STATE_FLAG_FLASH_DIRTY   (1u << 0)
+#define STATE_FLAG_SLOT_EMPTY    (1u << 1)
 
 /* Key bitmask shared by physical 4x4 keypad (bits 0..12) and PC host (bits 0..4) */
 #define KEY_BIT_UP               (1u << 0)
