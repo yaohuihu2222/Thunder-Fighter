@@ -3,7 +3,11 @@
 
 #include <string.h>
 
-#define PLAYER_MIN_Y           2u
+/* 4-pixel fighter shape: nose at (px, py-1), wings at (px-1..px+1, py).
+ * Nose can reach full width x=0..7; outer wing clips at screen edges so edge obstacles are hittable. */
+#define PLAYER_MIN_X           0u
+#define PLAYER_MAX_X           (GAME_W - 1u)
+#define PLAYER_MIN_Y           3u
 #define PLAYER_START_X         3u
 #define PLAYER_START_Y         (GAME_H - 1u)
 
@@ -11,41 +15,61 @@
 #define FIRE_CD_NORMAL_MS      320u
 #define FIRE_CD_RAPID_MS       140u
 #define BULLET_STEP_MS         60u
-#define POWERUP_STEP_MS        350u
+#define POWERUP_STEP_MS        180u /* ~5.5 row/s: faster than obstacles */
+#define POWERUP_SPAWN_CHECK_MS 4500u
 #define BUFF_DURATION_MS       6000u
-#define WIN_DISPLAY_MS         3000u
+#define WIN_DISPLAY_MS         3600u
+#define WIN_SCROLL_STEP_MS     120u
 #define GAMEOVER_DISPLAY_MS    2000u
+#define EMPTY_NOTICE_MS        1000u
+
+#define ENDLESS_START_SPEED    10u /* 1.0 row/s */
+#define ENDLESS_MAX_SPEED      40u /* 4.0 row/s */
+#define ENDLESS_KILLS_PER_STEP 3u
+#define ENDLESS_SPEED_STEP     2u  /* +0.2 row/s every 3 kills */
 
 #define GRAY_OFF               0u
 #define GRAY_LOW               1u
 #define GRAY_MID               2u
 #define GRAY_HIGH              3u
 
-/* Built-in 3 campaign levels */
-static const CustomLevel_t k_builtin_levels[GAME_BUILTIN_LEVELS] = {
-    { 1u, OBS_TYPE_MIX, 10u, 10u, {0}, {0} }, /* Level 1: 1.0 row/s, 10 obstacles */
-    { 1u, OBS_TYPE_MIX, 15u, 14u, {0}, {0} }, /* Level 2: 1.5 row/s, 14 obstacles */
-    { 1u, OBS_TYPE_MIX, 20u, 18u, {0}, {0} }  /* Level 3: 2.0 row/s, 18 obstacles */
+#define MENU_ITEM_COUNT        7u
+
+/* Menu order in IDLE home screen: 1, 2, 3, Endless(8), C1(4), C2(5), C3(6) */
+static const uint8_t k_menu_levels[MENU_ITEM_COUNT] = {
+    1u, 2u, 3u, GAME_LEVEL_ENDLESS, 4u, 5u, 6u
 };
 
-/* 16x8 vertical "WIN" bitmap (bit x corresponds to column x, 0=left .. 7=right) */
-static const uint8_t k_win_bitmap[GAME_H] = {
-    0x00u, /* y=0  */
-    0x42u, /* y=1  W */
-    0x42u, /* y=2  W */
-    0x5Au, /* y=3  W */
-    0x66u, /* y=4  W */
-    0x42u, /* y=5  W */
-    0x00u, /* y=6  */
-    0x3Cu, /* y=7  I */
-    0x18u, /* y=8  I */
-    0x3Cu, /* y=9  I */
-    0x00u, /* y=10 */
-    0x42u, /* y=11 N */
-    0x46u, /* y=12 N */
-    0x4Au, /* y=13 N */
-    0x52u, /* y=14 N */
-    0x62u  /* y=15 N */
+/* Built-in 3 campaign levels */
+static const CustomLevel_t k_builtin_levels[GAME_BUILTIN_LEVELS] = {
+    { 1u, OBS_TYPE_MIX, 10u, 15u, {0}, {0} }, /* Level 1: 1.0 row/s, 15 obstacles */
+    { 1u, OBS_TYPE_MIX, 15u, 21u, {0}, {0} }, /* Level 2: 1.5 row/s, 21 obstacles */
+    { 1u, OBS_TYPE_MIX, 20u, 27u, {0}, {0} }  /* Level 3: 2.0 row/s, 27 obstacles */
+};
+
+/* 6-row top-half (y=1..6) menu glyphs (bit x = col x, 0=left .. 7=right) */
+static const uint8_t k_glyph_1[6]   = { 0x18u, 0x1Cu, 0x18u, 0x18u, 0x18u, 0x3Cu };
+static const uint8_t k_glyph_2[6]   = { 0x3Cu, 0x42u, 0x20u, 0x18u, 0x04u, 0x7Eu };
+static const uint8_t k_glyph_3[6]   = { 0x3Cu, 0x42u, 0x38u, 0x20u, 0x42u, 0x3Cu };
+static const uint8_t k_glyph_inf[6] = { 0x00u, 0x66u, 0x99u, 0x99u, 0x66u, 0x00u }; /* infinity symbol */
+static const uint8_t k_glyph_c1[6]  = { 0x4Eu, 0x61u, 0x41u, 0x41u, 0x41u, 0xEEu }; /* C1 */
+static const uint8_t k_glyph_c2[6]  = { 0x6Eu, 0x91u, 0x41u, 0x21u, 0x21u, 0xEEu }; /* C2 */
+static const uint8_t k_glyph_c3[6]  = { 0x6Eu, 0x81u, 0x61u, 0x81u, 0x81u, 0x6Eu }; /* C3 */
+static const uint8_t k_glyph_no[6]  = { 0x69u, 0x9Bu, 0x9Du, 0x99u, 0x99u, 0x69u }; /* NO (unset prompt) */
+
+/* Vertical scrolling "W I N" banner: 24 rows looping upward across 16x8 */
+#define WIN_BANNER_ROWS 24u
+static const uint8_t k_win_banner_rows[WIN_BANNER_ROWS] = {
+    /* W (5 rows) */
+    0x42u, 0x42u, 0x5Au, 0x66u, 0x42u,
+    0x00u, 0x00u,
+    /* I (5 rows) */
+    0x3Cu, 0x18u, 0x18u, 0x18u, 0x3Cu,
+    0x00u, 0x00u,
+    /* N (5 rows) */
+    0x42u, 0x46u, 0x4Au, 0x52u, 0x62u,
+    /* Trailing gap (5 rows) */
+    0x00u, 0x00u, 0x00u, 0x00u, 0x00u
 };
 
 /* 16x8 "X" bitmap for game over */
@@ -91,20 +115,123 @@ static void put_u32_le(uint8_t *dst, uint32_t v) {
     dst[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
-static uint16_t count_on_screen_obs(const GameContext_t *ctx) {
-    uint16_t count = 0u;
-    for (uint8_t y = 0u; y < GAME_H; ++y) {
-        for (uint8_t x = 0u; x < GAME_W; ++x) {
-            if (ctx->obs_hp[y][x] > 0u) {
-                ++count;
+static uint8_t menu_index_of(uint8_t level_num) {
+    for (uint8_t i = 0u; i < MENU_ITEM_COUNT; ++i) {
+        if (k_menu_levels[i] == level_num) {
+            return i;
+        }
+    }
+    return 0u;
+}
+
+static bool is_level_available(const GameContext_t *ctx, uint8_t level_num) {
+    if (level_num >= 1u && level_num <= GAME_BUILTIN_LEVELS) {
+        return true;
+    }
+    if (level_num == GAME_LEVEL_ENDLESS) {
+        return true;
+    }
+    if (level_num >= 4u && level_num <= (3u + GAME_CUSTOM_SLOTS)) {
+        return ctx->flash_data.levels[level_num - 4u].valid != 0u;
+    }
+    return false;
+}
+
+static bool obs_contains(const Obstacle_t *obs, uint8_t x, uint8_t y) {
+    return (obs->active != 0u)
+        && (x >= obs->x) && (x < (uint8_t)(obs->x + obs->w))
+        && (y >= obs->y) && (y < (uint8_t)(obs->y + obs->h));
+}
+
+static int find_obstacle_at(const GameContext_t *ctx, uint8_t x, uint8_t y) {
+    for (uint8_t i = 0u; i < GAME_MAX_OBSTACLES; ++i) {
+        if (obs_contains(&ctx->obstacles[i], x, y)) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+/* Check if (x, y) belongs to the 4-pixel fighter shape (with edge-clipped wings) */
+static bool player_occupies(const GameContext_t *ctx, uint8_t x, uint8_t y) {
+    if (y == (uint8_t)(ctx->py - 1u) && x == ctx->px) {
+        return true;
+    }
+    if (y == ctx->py) {
+        if (x == ctx->px) {
+            return true;
+        }
+        if (ctx->px > 0u && x == (uint8_t)(ctx->px - 1u)) {
+            return true;
+        }
+        if ((uint8_t)(ctx->px + 1u) < GAME_W && x == (uint8_t)(ctx->px + 1u)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool player_hits_any_obstacle(const GameContext_t *ctx) {
+    if (find_obstacle_at(ctx, ctx->px, (uint8_t)(ctx->py - 1u)) >= 0) {
+        return true;
+    }
+    if (find_obstacle_at(ctx, ctx->px, ctx->py) >= 0) {
+        return true;
+    }
+    if (ctx->px > 0u && find_obstacle_at(ctx, (uint8_t)(ctx->px - 1u), ctx->py) >= 0) {
+        return true;
+    }
+    if ((uint8_t)(ctx->px + 1u) < GAME_W && find_obstacle_at(ctx, (uint8_t)(ctx->px + 1u), ctx->py) >= 0) {
+        return true;
+    }
+    return false;
+}
+
+static bool is_rect_free(const GameContext_t *ctx, uint8_t x, uint8_t y, uint8_t w, uint8_t h) {
+    if ((uint8_t)(x + w) > GAME_W || (uint8_t)(y + h) > GAME_H) {
+        return false;
+    }
+    for (uint8_t dy = 0u; dy < h; ++dy) {
+        for (uint8_t dx = 0u; dx < w; ++dx) {
+            if (find_obstacle_at(ctx, (uint8_t)(x + dx), (uint8_t)(y + dy)) >= 0) {
+                return false;
             }
+        }
+    }
+    return true;
+}
+
+static bool add_obstacle(GameContext_t *ctx, uint8_t x, uint8_t y, uint8_t w, uint8_t h, uint8_t hp) {
+    for (uint8_t i = 0u; i < GAME_MAX_OBSTACLES; ++i) {
+        if (ctx->obstacles[i].active == 0u) {
+            ctx->obstacles[i].x = x;
+            ctx->obstacles[i].y = y;
+            ctx->obstacles[i].w = w;
+            ctx->obstacles[i].h = h;
+            ctx->obstacles[i].hp = hp;
+            ctx->obstacles[i].max_hp = hp;
+            ctx->obstacles[i].active = 1u;
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint16_t count_active_obs(const GameContext_t *ctx) {
+    uint16_t count = 0u;
+    for (uint8_t i = 0u; i < GAME_MAX_OBSTACLES; ++i) {
+        if (ctx->obstacles[i].active != 0u) {
+            ++count;
         }
     }
     return count;
 }
 
 static uint16_t count_remaining_obs(const GameContext_t *ctx) {
-    uint16_t total = count_on_screen_obs(ctx);
+    uint16_t total = count_active_obs(ctx);
+    if (ctx->level == GAME_LEVEL_ENDLESS) {
+        return total;
+    }
     if (ctx->active_cfg.obs_type == OBS_TYPE_CUSTOM) {
         for (uint8_t idx = ctx->custom_row_idx; idx < 8u; ++idx) {
             uint8_t bits = ctx->active_cfg.pattern_rows[7u - idx];
@@ -121,8 +248,7 @@ static uint16_t count_remaining_obs(const GameContext_t *ctx) {
 }
 
 static void clear_field(GameContext_t *ctx) {
-    memset(ctx->obs_hp, 0, sizeof(ctx->obs_hp));
-    memset(ctx->obs_damaged, 0, sizeof(ctx->obs_damaged));
+    memset(ctx->obstacles, 0, sizeof(ctx->obstacles));
     memset(ctx->bullets, 0, sizeof(ctx->bullets));
     memset(&ctx->powerup, 0, sizeof(ctx->powerup));
     ctx->px = PLAYER_START_X;
@@ -135,19 +261,95 @@ static void clear_field(GameContext_t *ctx) {
     ctx->drop_acc_ms = 0u;
     ctx->bullet_acc_ms = 0u;
     ctx->powerup_acc_ms = 0u;
+    ctx->powerup_spawn_acc_ms = 0u;
     ctx->move_repeat_ms = 0u;
     ctx->fire_cd_ms = 0u;
     ctx->spawn_cooldown_drops = 0u;
+    ctx->win_scroll_row = 0u;
+}
+
+static void draw_glyph_6rows(GameContext_t *ctx, const uint8_t glyph[6], uint8_t y0, uint8_t gray) {
+    for (uint8_t r = 0u; r < 6u; ++r) {
+        uint8_t y = (uint8_t)(y0 + r);
+        if (y >= GAME_H) {
+            break;
+        }
+        for (uint8_t x = 0u; x < GAME_W; ++x) {
+            if ((glyph[r] & (uint8_t)(1u << x)) != 0u) {
+                ctx->gray_fb[y][x] = gray;
+                ctx->layer_fb[y][x] = LAYER_TEXT;
+            }
+        }
+    }
+}
+
+static void render_idle_menu(GameContext_t *ctx) {
+    bool blink_on = ((ctx->blink_acc_ms / 250u) % 2u) == 0u;
+
+    /* Top half (y=1..6): show "NO" prompt if user tried to start an unset C1~C3 */
+    if (ctx->empty_notice_ms > 0u) {
+        if (blink_on) {
+            draw_glyph_6rows(ctx, k_glyph_no, 1u, GRAY_HIGH);
+        }
+    } else {
+        const uint8_t *glyph = k_glyph_1;
+        switch (ctx->selected_level) {
+        case 1u: glyph = k_glyph_1; break;
+        case 2u: glyph = k_glyph_2; break;
+        case 3u: glyph = k_glyph_3; break;
+        case GAME_LEVEL_ENDLESS: glyph = k_glyph_inf; break;
+        case 4u: glyph = k_glyph_c1; break;
+        case 5u: glyph = k_glyph_c2; break;
+        case 6u: glyph = k_glyph_c3; break;
+        default: glyph = k_glyph_1; break;
+        }
+        bool avail = is_level_available(ctx, ctx->selected_level);
+        uint8_t glyph_gray = avail ? GRAY_HIGH : (blink_on ? GRAY_LOW : GRAY_OFF);
+        draw_glyph_6rows(ctx, glyph, 1u, glyph_gray);
+    }
+
+    /* Lower half: fighter preview (* / ***) at y=10..11 + blinking left/right indicators */
+    ctx->gray_fb[10][3] = GRAY_HIGH;
+    ctx->layer_fb[10][3] = LAYER_PLAYER;
+    for (uint8_t x = 2u; x <= 4u; ++x) {
+        ctx->gray_fb[11][x] = GRAY_HIGH;
+        ctx->layer_fb[11][x] = LAYER_PLAYER;
+    }
+    if (blink_on) {
+        ctx->gray_fb[11][0] = GRAY_MID;
+        ctx->layer_fb[11][0] = LAYER_TEXT;
+        ctx->gray_fb[11][7] = GRAY_MID;
+        ctx->layer_fb[11][7] = LAYER_TEXT;
+    }
+
+    /* Bottom row (y=15): 7 menu dots (cols 0..6); selected=HIGH, available=LOW, unset=OFF */
+    uint8_t sel_idx = menu_index_of(ctx->selected_level);
+    for (uint8_t i = 0u; i < MENU_ITEM_COUNT; ++i) {
+        if (i == sel_idx) {
+            ctx->gray_fb[15][i] = GRAY_HIGH;
+            ctx->layer_fb[15][i] = LAYER_TEXT;
+        } else if (is_level_available(ctx, k_menu_levels[i])) {
+            ctx->gray_fb[15][i] = GRAY_LOW;
+            ctx->layer_fb[15][i] = LAYER_TEXT;
+        }
+    }
 }
 
 static void render_frame(GameContext_t *ctx) {
     memset(ctx->gray_fb, GRAY_OFF, sizeof(ctx->gray_fb));
     memset(ctx->layer_fb, LAYER_EMPTY, sizeof(ctx->layer_fb));
 
+    if (ctx->state == GAME_STATE_IDLE) {
+        render_idle_menu(ctx);
+        return;
+    }
+
     if (ctx->state == GAME_STATE_WIN) {
+        /* Vertically scrolling "W / I / N" looping upward across y=0..15 */
         for (uint8_t y = 0u; y < GAME_H; ++y) {
+            uint8_t row_bits = k_win_banner_rows[(uint8_t)((ctx->win_scroll_row + y) % WIN_BANNER_ROWS)];
             for (uint8_t x = 0u; x < GAME_W; ++x) {
-                if ((k_win_bitmap[y] & (uint8_t)(1u << x)) != 0u) {
+                if ((row_bits & (uint8_t)(1u << x)) != 0u) {
                     ctx->gray_fb[y][x] = GRAY_HIGH;
                     ctx->layer_fb[y][x] = LAYER_TEXT;
                 }
@@ -171,21 +373,35 @@ static void render_frame(GameContext_t *ctx) {
         return;
     }
 
-    /* Obstacles */
+    /* Unified obstacle style:
+     * - 1x1 (1 HP) & full 2x2 (2 HP): GRAY_MID steady
+     * - damaged 2x2 (1 HP remaining): GRAY_LOW slow blink */
     bool slow_blink = ((ctx->blink_acc_ms / 200u) % 2u) == 0u;
-    for (uint8_t y = 0u; y < GAME_H; ++y) {
-        for (uint8_t x = 0u; x < GAME_W; ++x) {
-            uint8_t hp = ctx->obs_hp[y][x];
-            if (hp >= 2u) {
-                ctx->gray_fb[y][x] = GRAY_HIGH;
-                ctx->layer_fb[y][x] = LAYER_OBS_ARMOR_FULL;
-            } else if (hp == 1u) {
-                if (ctx->obs_damaged[y][x] != 0u) {
-                    ctx->gray_fb[y][x] = slow_blink ? GRAY_LOW : GRAY_OFF;
-                    ctx->layer_fb[y][x] = LAYER_OBS_ARMOR_DAMAGED;
-                } else {
-                    ctx->gray_fb[y][x] = GRAY_MID;
-                    ctx->layer_fb[y][x] = LAYER_OBS_NORMAL;
+    for (uint8_t i = 0u; i < GAME_MAX_OBSTACLES; ++i) {
+        const Obstacle_t *obs = &ctx->obstacles[i];
+        if (obs->active == 0u) {
+            continue;
+        }
+        uint8_t gray;
+        uint8_t layer;
+        if (obs->hp >= 2u) {
+            gray = GRAY_MID;
+            layer = LAYER_OBS_ARMOR_FULL;
+        } else if (obs->max_hp >= 2u) {
+            gray = slow_blink ? GRAY_LOW : GRAY_OFF;
+            layer = LAYER_OBS_ARMOR_DAMAGED;
+        } else {
+            gray = GRAY_MID;
+            layer = LAYER_OBS_NORMAL;
+        }
+
+        for (uint8_t dy = 0u; dy < obs->h; ++dy) {
+            for (uint8_t dx = 0u; dx < obs->w; ++dx) {
+                uint8_t x = (uint8_t)(obs->x + dx);
+                uint8_t y = (uint8_t)(obs->y + dy);
+                if (x < GAME_W && y < GAME_H) {
+                    ctx->gray_fb[y][x] = gray;
+                    ctx->layer_fb[y][x] = layer;
                 }
             }
         }
@@ -198,7 +414,7 @@ static void render_frame(GameContext_t *ctx) {
         ctx->layer_fb[ctx->powerup.y][ctx->powerup.x] = LAYER_POWERUP;
     }
 
-    /* Bullets */
+    /* Bullets: steady GRAY_HIGH */
     for (uint8_t i = 0u; i < GAME_MAX_BULLETS; ++i) {
         if (ctx->bullets[i].active != 0u && ctx->bullets[i].y < GAME_H && ctx->bullets[i].x < GAME_W) {
             ctx->gray_fb[ctx->bullets[i].y][ctx->bullets[i].x] = GRAY_HIGH;
@@ -206,10 +422,20 @@ static void render_frame(GameContext_t *ctx) {
         }
     }
 
-    /* Player (highest visual priority) */
-    if (ctx->py < GAME_H && ctx->px < GAME_W) {
+    /* 4-pixel fighter (* / ***): steady GRAY_HIGH, outer wings clip cleanly at x=0/7 */
+    if (ctx->py >= 1u && ctx->py < GAME_H && ctx->px < GAME_W) {
+        ctx->gray_fb[ctx->py - 1u][ctx->px] = GRAY_HIGH;
+        ctx->layer_fb[ctx->py - 1u][ctx->px] = LAYER_PLAYER;
         ctx->gray_fb[ctx->py][ctx->px] = GRAY_HIGH;
         ctx->layer_fb[ctx->py][ctx->px] = LAYER_PLAYER;
+        if (ctx->px > 0u) {
+            ctx->gray_fb[ctx->py][ctx->px - 1u] = GRAY_HIGH;
+            ctx->layer_fb[ctx->py][ctx->px - 1u] = LAYER_PLAYER;
+        }
+        if ((uint8_t)(ctx->px + 1u) < GAME_W) {
+            ctx->gray_fb[ctx->py][ctx->px + 1u] = GRAY_HIGH;
+            ctx->layer_fb[ctx->py][ctx->px + 1u] = LAYER_PLAYER;
+        }
     }
 }
 
@@ -222,8 +448,8 @@ static bool spawn_obstacle_now(GameContext_t *ctx) {
         uint8_t arm = (uint8_t)(ctx->active_cfg.armor_rows[7u - ctx->custom_row_idx] & pat);
         for (uint8_t x = 0u; x < GAME_W; ++x) {
             if ((pat & (uint8_t)(1u << x)) != 0u) {
-                ctx->obs_hp[0][x] = ((arm & (uint8_t)(1u << x)) != 0u) ? 2u : 1u;
-                ctx->obs_damaged[0][x] = 0u;
+                uint8_t hp = ((arm & (uint8_t)(1u << x)) != 0u) ? 2u : 1u;
+                add_obstacle(ctx, x, 0u, 1u, 1u, hp);
             }
         }
         ctx->custom_row_idx++;
@@ -233,7 +459,8 @@ static bool spawn_obstacle_now(GameContext_t *ctx) {
         return true;
     }
 
-    if (ctx->pending_spawns == 0u) {
+    bool endless = (ctx->level == GAME_LEVEL_ENDLESS);
+    if (!endless && ctx->pending_spawns == 0u) {
         return false;
     }
 
@@ -241,26 +468,30 @@ static bool spawn_obstacle_now(GameContext_t *ctx) {
     if (ctx->active_cfg.obs_type == OBS_TYPE_2X2) {
         spawn_2x2 = true;
     } else if (ctx->active_cfg.obs_type == OBS_TYPE_MIX) {
-        uint8_t threshold = (ctx->level == 1u) ? 35u : ((ctx->level == 2u) ? 50u : 65u);
+        uint8_t threshold;
+        if (endless) {
+            uint16_t extra = (uint16_t)((ctx->hits / 2u) * 5u);
+            threshold = (extra >= 30u) ? 65u : (uint8_t)(35u + extra);
+        } else {
+            threshold = (ctx->level == 1u) ? 35u : ((ctx->level == 2u) ? 50u : 65u);
+        }
         spawn_2x2 = ((rng_next(ctx) % 100u) < threshold);
     }
 
-    uint8_t armor_pct = (ctx->level == 2u) ? 20u : ((ctx->level == 3u) ? 35u : 0u);
-    uint8_t hp = ((armor_pct > 0u) && ((rng_next(ctx) % 100u) < armor_pct)) ? 2u : 1u;
-
+    /* 1x1 obstacle = 1 HP, 2x2 obstacle = 2 HP (whole entity) */
     if (spawn_2x2) {
         uint8_t start_x = (uint8_t)(rng_next(ctx) % (GAME_W - 1u));
         for (uint8_t attempt = 0u; attempt < (GAME_W - 1u); ++attempt) {
             uint8_t x = (uint8_t)((start_x + attempt) % (GAME_W - 1u));
-            if (ctx->obs_hp[0][x] == 0u && ctx->obs_hp[0][x + 1u] == 0u &&
-                ctx->obs_hp[1][x] == 0u && ctx->obs_hp[1][x + 1u] == 0u) {
-                ctx->obs_hp[0][x] = hp;
-                ctx->obs_hp[0][x + 1u] = hp;
-                ctx->obs_hp[1][x] = hp;
-                ctx->obs_hp[1][x + 1u] = hp;
-                ctx->pending_spawns--;
-                ctx->spawn_cooldown_drops = 2u;
-                return true;
+            if (is_rect_free(ctx, x, 0u, 2u, 2u)) {
+                if (add_obstacle(ctx, x, 0u, 2u, 2u, 2u)) {
+                    if (!endless) {
+                        ctx->pending_spawns--;
+                    }
+                    ctx->spawn_cooldown_drops = 2u;
+                    return true;
+                }
+                return false;
             }
         }
         return false;
@@ -268,11 +499,15 @@ static bool spawn_obstacle_now(GameContext_t *ctx) {
         uint8_t start_x = (uint8_t)(rng_next(ctx) % GAME_W);
         for (uint8_t attempt = 0u; attempt < GAME_W; ++attempt) {
             uint8_t x = (uint8_t)((start_x + attempt) % GAME_W);
-            if (ctx->obs_hp[0][x] == 0u) {
-                ctx->obs_hp[0][x] = hp;
-                ctx->pending_spawns--;
-                ctx->spawn_cooldown_drops = 1u;
-                return true;
+            if (is_rect_free(ctx, x, 0u, 1u, 1u)) {
+                if (add_obstacle(ctx, x, 0u, 1u, 1u, 1u)) {
+                    if (!endless) {
+                        ctx->pending_spawns--;
+                    }
+                    ctx->spawn_cooldown_drops = 1u;
+                    return true;
+                }
+                return false;
             }
         }
         return false;
@@ -285,9 +520,17 @@ static bool load_and_start_level(GameContext_t *ctx, uint8_t level_num, const Cu
         cfg = *override_cfg;
     } else if (level_num >= 1u && level_num <= GAME_BUILTIN_LEVELS) {
         cfg = k_builtin_levels[level_num - 1u];
+    } else if (level_num == GAME_LEVEL_ENDLESS) {
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.valid = 1u;
+        cfg.obs_type = OBS_TYPE_MIX;
+        cfg.speed_x10 = ENDLESS_START_SPEED;
+        cfg.total_obs = 0u;
     } else if (level_num >= 4u && level_num <= (3u + GAME_CUSTOM_SLOTS)) {
         uint8_t slot = (uint8_t)(level_num - 4u);
         if (ctx->flash_data.levels[slot].valid == 0u) {
+            ctx->empty_notice_ms = EMPTY_NOTICE_MS;
+            ctx->blink_acc_ms = 0u;
             return false;
         }
         cfg = ctx->flash_data.levels[slot];
@@ -296,13 +539,18 @@ static bool load_and_start_level(GameContext_t *ctx, uint8_t level_num, const Cu
     }
 
     clear_field(ctx);
+    ctx->empty_notice_ms = 0u;
     ctx->level = level_num;
-    ctx->selected_level = level_num;
+    if (level_num != GAME_LEVEL_RAM_PRESET) {
+        ctx->selected_level = level_num;
+    }
     ctx->active_cfg = cfg;
     ctx->speed_x10 = (cfg.speed_x10 < 5u) ? 5u : ((cfg.speed_x10 > 50u) ? 50u : cfg.speed_x10);
     ctx->custom_row_idx = 0u;
 
-    if (cfg.obs_type == OBS_TYPE_CUSTOM) {
+    if (level_num == GAME_LEVEL_ENDLESS) {
+        ctx->pending_spawns = 0u;
+    } else if (cfg.obs_type == OBS_TYPE_CUSTOM) {
         ctx->pending_spawns = 8u;
     } else {
         ctx->pending_spawns = (cfg.total_obs == 0u) ? 10u : cfg.total_obs;
@@ -350,24 +598,26 @@ static void collect_powerup(GameContext_t *ctx) {
     ctx->buff_remain_ms = BUFF_DURATION_MS;
 }
 
-static void hit_obstacle_cell(GameContext_t *ctx, uint8_t x, uint8_t y) {
-    if (ctx->obs_hp[y][x] == 0u) {
+static void hit_obstacle_at(GameContext_t *ctx, uint8_t x, uint8_t y) {
+    int idx = find_obstacle_at(ctx, x, y);
+    if (idx < 0) {
         return;
     }
-    if (ctx->obs_hp[y][x] >= 2u) {
-        ctx->obs_hp[y][x] = 1u;
-        ctx->obs_damaged[y][x] = 1u;
+    Obstacle_t *obs = &ctx->obstacles[idx];
+    if (obs->hp > 1u) {
+        obs->hp--;
         return;
     }
-    ctx->obs_hp[y][x] = 0u;
-    ctx->obs_damaged[y][x] = 0u;
+
+    obs->hp = 0u;
+    obs->active = 0u;
     ctx->hits++;
 
-    /* 15% chance to drop a power-up if none is currently active on screen */
-    if (ctx->powerup.active == 0u && y < (GAME_H - 2u) && (rng_next(ctx) % 100u) < 15u) {
-        ctx->powerup.x = x;
-        ctx->powerup.y = y;
-        ctx->powerup.active = 1u;
+    /* Endless mode: speed ramps up smoothly with kill count */
+    if (ctx->level == GAME_LEVEL_ENDLESS) {
+        uint32_t next_spd = (uint32_t)ENDLESS_START_SPEED
+                          + ((uint32_t)(ctx->hits / ENDLESS_KILLS_PER_STEP) * ENDLESS_SPEED_STEP);
+        ctx->speed_x10 = (next_spd > ENDLESS_MAX_SPEED) ? ENDLESS_MAX_SPEED : (uint8_t)next_spd;
     }
 }
 
@@ -376,8 +626,8 @@ static void spawn_single_bullet(GameContext_t *ctx, uint8_t x, uint8_t y) {
         return;
     }
     ctx->bullets_fired++;
-    if (ctx->obs_hp[y][x] > 0u) {
-        hit_obstacle_cell(ctx, x, y);
+    if (find_obstacle_at(ctx, x, y) >= 0) {
+        hit_obstacle_at(ctx, x, y);
         return;
     }
     for (uint8_t i = 0u; i < GAME_MAX_BULLETS; ++i) {
@@ -391,20 +641,21 @@ static void spawn_single_bullet(GameContext_t *ctx, uint8_t x, uint8_t y) {
 }
 
 static void fire_weapons(GameContext_t *ctx) {
-    if (ctx->py == 0u) {
+    if (ctx->py < 2u) {
         return;
     }
-    uint8_t by = (uint8_t)(ctx->py - 1u);
+    uint8_t nose_by = (uint8_t)(ctx->py - 2u);
+    uint8_t wing_by = (uint8_t)(ctx->py - 1u);
     if (ctx->buff_type == BUFF_TRIPLE_SHOT) {
         if (ctx->px > 0u) {
-            spawn_single_bullet(ctx, (uint8_t)(ctx->px - 1u), by);
+            spawn_single_bullet(ctx, (uint8_t)(ctx->px - 1u), wing_by);
         }
-        spawn_single_bullet(ctx, ctx->px, by);
-        if (ctx->px + 1u < GAME_W) {
-            spawn_single_bullet(ctx, (uint8_t)(ctx->px + 1u), by);
+        spawn_single_bullet(ctx, ctx->px, nose_by);
+        if ((uint8_t)(ctx->px + 1u) < GAME_W) {
+            spawn_single_bullet(ctx, (uint8_t)(ctx->px + 1u), wing_by);
         }
     } else {
-        spawn_single_bullet(ctx, ctx->px, by);
+        spawn_single_bullet(ctx, ctx->px, nose_by);
     }
     ctx->fire_cd_ms = (ctx->buff_type == BUFF_RAPID_FIRE) ? FIRE_CD_RAPID_MS : FIRE_CD_NORMAL_MS;
 }
@@ -421,33 +672,25 @@ static void step_bullets(GameContext_t *ctx) {
         ctx->bullets[i].y--;
         uint8_t bx = ctx->bullets[i].x;
         uint8_t by = ctx->bullets[i].y;
-        if (ctx->obs_hp[by][bx] > 0u) {
+        if (find_obstacle_at(ctx, bx, by) >= 0) {
             ctx->bullets[i].active = 0u;
-            hit_obstacle_cell(ctx, bx, by);
+            hit_obstacle_at(ctx, bx, by);
         }
     }
 }
 
 static void step_obstacles_drop(GameContext_t *ctx) {
-    for (int y = (int)GAME_H - 2; y >= 0; --y) {
-        for (uint8_t x = 0u; x < GAME_W; ++x) {
-            ctx->obs_hp[y + 1][x] = ctx->obs_hp[y][x];
-            ctx->obs_damaged[y + 1][x] = ctx->obs_damaged[y][x];
+    for (uint8_t i = 0u; i < GAME_MAX_OBSTACLES; ++i) {
+        if (ctx->obstacles[i].active != 0u) {
+            ctx->obstacles[i].y++;
+            if ((uint8_t)(ctx->obstacles[i].y + ctx->obstacles[i].h - 1u) >= (GAME_H - 1u)) {
+                fail_current_level(ctx);
+                return;
+            }
         }
-    }
-    for (uint8_t x = 0u; x < GAME_W; ++x) {
-        ctx->obs_hp[0][x] = 0u;
-        ctx->obs_damaged[0][x] = 0u;
     }
 
-    /* Check bottom touch (y == GAME_H - 1) or player collision */
-    for (uint8_t x = 0u; x < GAME_W; ++x) {
-        if (ctx->obs_hp[GAME_H - 1u][x] > 0u) {
-            fail_current_level(ctx);
-            return;
-        }
-    }
-    if (ctx->obs_hp[ctx->py][ctx->px] > 0u) {
+    if (player_hits_any_obstacle(ctx)) {
         fail_current_level(ctx);
         return;
     }
@@ -457,9 +700,9 @@ static void step_obstacles_drop(GameContext_t *ctx) {
         if (ctx->bullets[i].active != 0u) {
             uint8_t bx = ctx->bullets[i].x;
             uint8_t by = ctx->bullets[i].y;
-            if (ctx->obs_hp[by][bx] > 0u) {
+            if (find_obstacle_at(ctx, bx, by) >= 0) {
                 ctx->bullets[i].active = 0u;
-                hit_obstacle_cell(ctx, bx, by);
+                hit_obstacle_at(ctx, bx, by);
             }
         }
     }
@@ -467,7 +710,7 @@ static void step_obstacles_drop(GameContext_t *ctx) {
     /* Spawn new obstacles if due */
     if (ctx->active_cfg.obs_type == OBS_TYPE_CUSTOM) {
         spawn_obstacle_now(ctx);
-    } else if (ctx->pending_spawns > 0u) {
+    } else if (ctx->level == GAME_LEVEL_ENDLESS || ctx->pending_spawns > 0u) {
         if (ctx->spawn_cooldown_drops > 0u) {
             ctx->spawn_cooldown_drops--;
         }
@@ -478,22 +721,31 @@ static void step_obstacles_drop(GameContext_t *ctx) {
 }
 
 static void check_level_clear(GameContext_t *ctx) {
-    if (ctx->state != GAME_STATE_RUNNING) {
+    if (ctx->state != GAME_STATE_RUNNING || ctx->level == GAME_LEVEL_ENDLESS) {
         return;
     }
-    if (ctx->pending_spawns > 0u || count_on_screen_obs(ctx) > 0u) {
+    if (ctx->pending_spawns > 0u || count_active_obs(ctx) > 0u) {
         return;
     }
 
-    if (ctx->level >= 1u && ctx->level < GAME_BUILTIN_LEVELS) {
-        record_result(ctx, RESULT_CLEAR);
-        load_and_start_level(ctx, (uint8_t)(ctx->level + 1u), NULL);
-    } else {
-        record_result(ctx, RESULT_ALL_WIN);
-        clear_field(ctx);
-        ctx->state = GAME_STATE_WIN;
-        ctx->state_timer_ms = 0u;
+    LevelResultCode_t code = (ctx->level == GAME_BUILTIN_LEVELS || ctx->level >= 4u)
+                           ? RESULT_ALL_WIN
+                           : RESULT_CLEAR;
+    record_result(ctx, code);
+
+    /* Advance home menu selection after clearing built-in levels: 1 -> 2 -> 3 -> Endless */
+    if (ctx->level == 1u) {
+        ctx->selected_level = 2u;
+    } else if (ctx->level == 2u) {
+        ctx->selected_level = 3u;
+    } else if (ctx->level == 3u) {
+        ctx->selected_level = GAME_LEVEL_ENDLESS;
     }
+
+    clear_field(ctx);
+    ctx->state = GAME_STATE_WIN;
+    ctx->state_timer_ms = 0u;
+    ctx->win_scroll_row = 0u;
 }
 
 static void init_default_flash_data(FlashData_t *fd) {
@@ -609,11 +861,11 @@ void Game_ApplyCommand(GameContext_t *ctx, uint8_t cmd, uint8_t arg) {
     case GAME_CMD_START:
         if (ctx->state == GAME_STATE_PAUSED) {
             ctx->state = GAME_STATE_RUNNING;
-        } else if (ctx->state != GAME_STATE_RUNNING) {
-            uint8_t target = (ctx->selected_level >= 1u && ctx->selected_level <= 6u) ? ctx->selected_level : 1u;
-            if (!load_and_start_level(ctx, target, NULL)) {
-                load_and_start_level(ctx, 1u, NULL);
-            }
+        } else if (ctx->state == GAME_STATE_WIN || ctx->state == GAME_STATE_GAMEOVER) {
+            clear_field(ctx);
+            ctx->state = GAME_STATE_IDLE;
+        } else if (ctx->state == GAME_STATE_IDLE) {
+            load_and_start_level(ctx, ctx->selected_level, NULL);
         }
         break;
 
@@ -626,19 +878,18 @@ void Game_ApplyCommand(GameContext_t *ctx, uint8_t cmd, uint8_t arg) {
         break;
 
     case GAME_CMD_RESTART:
-        if (ctx->level == 7u) {
+        if (ctx->level == GAME_LEVEL_RAM_PRESET) {
             CustomLevel_t copy = ctx->active_cfg;
-            load_and_start_level(ctx, 7u, &copy);
-        } else if (!load_and_start_level(ctx, ctx->level, NULL)) {
-            load_and_start_level(ctx, 1u, NULL);
+            load_and_start_level(ctx, GAME_LEVEL_RAM_PRESET, &copy);
+        } else {
+            load_and_start_level(ctx, ctx->level, NULL);
         }
         break;
 
     case GAME_CMD_EXIT:
         clear_field(ctx);
         ctx->state = GAME_STATE_IDLE;
-        ctx->level = 1u;
-        ctx->selected_level = 1u;
+        ctx->empty_notice_ms = 0u;
         ctx->speed_x10 = k_builtin_levels[0].speed_x10;
         break;
 
@@ -690,7 +941,7 @@ bool Game_ApplyLevelConfig(GameContext_t *ctx, uint8_t slot_action, const Custom
         ctx->active_cfg = clean;
         ctx->speed_x10 = clean.speed_x10;
         if (start_now) {
-            load_and_start_level(ctx, 7u, &clean);
+            load_and_start_level(ctx, GAME_LEVEL_RAM_PRESET, &clean);
         }
         return true;
     }
@@ -729,8 +980,36 @@ void Game_Tick(GameContext_t *ctx, uint32_t dt_ms, uint16_t hw_key_mask, uint8_t
     ctx->blink_acc_ms += dt_ms;
     handle_hw_control_edges(ctx, hw_key_mask);
 
+    uint8_t combined_act = (uint8_t)((hw_key_mask | pc_key_mask) & 0x1Fu);
+    uint8_t act_rising = (uint8_t)(combined_act & (uint8_t)(~ctx->prev_move_mask));
+
+    if (ctx->state == GAME_STATE_IDLE) {
+        if (ctx->empty_notice_ms > 0u) {
+            ctx->empty_notice_ms = (dt_ms >= ctx->empty_notice_ms)
+                                 ? 0u
+                                 : (uint16_t)(ctx->empty_notice_ms - dt_ms);
+        }
+        /* Left/Right (or Up/Down) cycles menu: 1 -> 2 -> 3 -> Endless -> C1 -> C2 -> C3 */
+        if ((act_rising & (KEY_BIT_RIGHT | KEY_BIT_DOWN)) != 0u) {
+            uint8_t idx = (uint8_t)((menu_index_of(ctx->selected_level) + 1u) % MENU_ITEM_COUNT);
+            ctx->selected_level = k_menu_levels[idx];
+            ctx->empty_notice_ms = 0u;
+        } else if ((act_rising & (KEY_BIT_LEFT | KEY_BIT_UP)) != 0u) {
+            uint8_t idx = (uint8_t)((menu_index_of(ctx->selected_level) + MENU_ITEM_COUNT - 1u) % MENU_ITEM_COUNT);
+            ctx->selected_level = k_menu_levels[idx];
+            ctx->empty_notice_ms = 0u;
+        } else if ((act_rising & KEY_BIT_FIRE) != 0u) {
+            load_and_start_level(ctx, ctx->selected_level, NULL);
+        }
+        ctx->prev_move_mask = combined_act;
+        render_frame(ctx);
+        return;
+    }
+
     if (ctx->state == GAME_STATE_WIN) {
         ctx->state_timer_ms += dt_ms;
+        ctx->win_scroll_row = (uint8_t)((ctx->state_timer_ms / WIN_SCROLL_STEP_MS) % WIN_BANNER_ROWS);
+        ctx->prev_move_mask = combined_act;
         if (ctx->state_timer_ms >= WIN_DISPLAY_MS) {
             Game_ApplyCommand(ctx, GAME_CMD_EXIT, 0u);
         } else {
@@ -741,6 +1020,7 @@ void Game_Tick(GameContext_t *ctx, uint32_t dt_ms, uint16_t hw_key_mask, uint8_t
 
     if (ctx->state == GAME_STATE_GAMEOVER) {
         ctx->state_timer_ms += dt_ms;
+        ctx->prev_move_mask = combined_act;
         if (ctx->state_timer_ms >= GAMEOVER_DISPLAY_MS) {
             Game_ApplyCommand(ctx, GAME_CMD_EXIT, 0u);
         } else {
@@ -750,6 +1030,7 @@ void Game_Tick(GameContext_t *ctx, uint32_t dt_ms, uint16_t hw_key_mask, uint8_t
     }
 
     if (ctx->state != GAME_STATE_RUNNING) {
+        ctx->prev_move_mask = combined_act;
         render_frame(ctx);
         return;
     }
@@ -767,14 +1048,14 @@ void Game_Tick(GameContext_t *ctx, uint32_t dt_ms, uint16_t hw_key_mask, uint8_t
     }
 
     /* Merged movement & firing inputs */
-    uint8_t combined_act = (uint8_t)((hw_key_mask | pc_key_mask) & 0x1Fu);
     uint8_t move_mask = (uint8_t)(combined_act & 0x0Fu);
+    uint8_t prev_move = (uint8_t)(ctx->prev_move_mask & 0x0Fu);
     bool fire_held = (combined_act & KEY_BIT_FIRE) != 0u;
 
     if (move_mask == 0u) {
         ctx->move_repeat_ms = 0u;
     } else {
-        bool trigger_move = (move_mask != ctx->prev_move_mask);
+        bool trigger_move = (move_mask != prev_move);
         if (!trigger_move) {
             if (dt_ms >= ctx->move_repeat_ms) {
                 trigger_move = true;
@@ -783,10 +1064,10 @@ void Game_Tick(GameContext_t *ctx, uint32_t dt_ms, uint16_t hw_key_mask, uint8_t
             }
         }
         if (trigger_move) {
-            if ((move_mask & KEY_BIT_LEFT) != 0u && ctx->px > 0u) {
+            if ((move_mask & KEY_BIT_LEFT) != 0u && ctx->px > PLAYER_MIN_X) {
                 ctx->px--;
             }
-            if ((move_mask & KEY_BIT_RIGHT) != 0u && ctx->px + 1u < GAME_W) {
+            if ((move_mask & KEY_BIT_RIGHT) != 0u && ctx->px < PLAYER_MAX_X) {
                 ctx->px++;
             }
             if ((move_mask & KEY_BIT_UP) != 0u && ctx->py > PLAYER_MIN_Y) {
@@ -797,17 +1078,18 @@ void Game_Tick(GameContext_t *ctx, uint32_t dt_ms, uint16_t hw_key_mask, uint8_t
             }
             ctx->move_repeat_ms = MOVE_REPEAT_MS;
 
-            if (ctx->obs_hp[ctx->py][ctx->px] > 0u) {
+            if (player_hits_any_obstacle(ctx)) {
                 fail_current_level(ctx);
+                ctx->prev_move_mask = combined_act;
                 render_frame(ctx);
                 return;
             }
-            if (ctx->powerup.active != 0u && ctx->powerup.x == ctx->px && ctx->powerup.y == ctx->py) {
+            if (ctx->powerup.active != 0u && player_occupies(ctx, ctx->powerup.x, ctx->powerup.y)) {
                 collect_powerup(ctx);
             }
         }
     }
-    ctx->prev_move_mask = move_mask;
+    ctx->prev_move_mask = combined_act;
 
     /* Weapon cooldown and firing */
     if (ctx->fire_cd_ms > dt_ms) {
@@ -826,7 +1108,7 @@ void Game_Tick(GameContext_t *ctx, uint32_t dt_ms, uint16_t hw_key_mask, uint8_t
         step_bullets(ctx);
     }
 
-    /* Power-up advancement */
+    /* Power-up periodic spawn from top (y=0) & fast downward movement */
     if (ctx->powerup.active != 0u) {
         ctx->powerup_acc_ms += dt_ms;
         while (ctx->powerup_acc_ms >= POWERUP_STEP_MS) {
@@ -836,13 +1118,22 @@ void Game_Tick(GameContext_t *ctx, uint32_t dt_ms, uint16_t hw_key_mask, uint8_t
                 ctx->powerup.active = 0u;
                 break;
             }
-            if (ctx->powerup.x == ctx->px && ctx->powerup.y == ctx->py) {
+            if (player_occupies(ctx, ctx->powerup.x, ctx->powerup.y)) {
                 collect_powerup(ctx);
                 break;
             }
         }
     } else {
         ctx->powerup_acc_ms = 0u;
+        ctx->powerup_spawn_acc_ms += dt_ms;
+        if (ctx->powerup_spawn_acc_ms >= POWERUP_SPAWN_CHECK_MS) {
+            ctx->powerup_spawn_acc_ms = 0u;
+            if ((rng_next(ctx) % 100u) < 60u) {
+                ctx->powerup.x = (uint8_t)(rng_next(ctx) % GAME_W);
+                ctx->powerup.y = 0u;
+                ctx->powerup.active = 1u;
+            }
+        }
     }
 
     /* Obstacle drop advancement */
@@ -861,23 +1152,76 @@ const uint8_t (*Game_GetGrayBuffer(const GameContext_t *ctx))[GAME_W] {
     return (ctx != NULL) ? ctx->gray_fb : NULL;
 }
 
+static void get_menu_level_preview(const GameContext_t *ctx, uint8_t level_num,
+                                   uint8_t *out_speed_x10, uint16_t *out_obs_count) {
+    if (level_num >= 1u && level_num <= GAME_BUILTIN_LEVELS) {
+        *out_speed_x10 = k_builtin_levels[level_num - 1u].speed_x10;
+        *out_obs_count = k_builtin_levels[level_num - 1u].total_obs;
+        return;
+    }
+    if (level_num == GAME_LEVEL_ENDLESS) {
+        *out_speed_x10 = ENDLESS_START_SPEED;
+        *out_obs_count = 0u;
+        return;
+    }
+    if (level_num >= 4u && level_num <= (3u + GAME_CUSTOM_SLOTS)) {
+        const CustomLevel_t *lv = &ctx->flash_data.levels[level_num - 4u];
+        if (lv->valid == 0u) {
+            *out_speed_x10 = 0u;
+            *out_obs_count = 0u;
+            return;
+        }
+        *out_speed_x10 = lv->speed_x10;
+        if (lv->obs_type == OBS_TYPE_CUSTOM) {
+            uint16_t pixels = 0u;
+            for (uint8_t r = 0u; r < 8u; ++r) {
+                for (uint8_t x = 0u; x < GAME_W; ++x) {
+                    if ((lv->pattern_rows[r] & (uint8_t)(1u << x)) != 0u) {
+                        ++pixels;
+                    }
+                }
+            }
+            *out_obs_count = pixels;
+        } else {
+            *out_obs_count = lv->total_obs;
+        }
+        return;
+    }
+    *out_speed_x10 = 0u;
+    *out_obs_count = 0u;
+}
+
 void Game_BuildStatePayload(const GameContext_t *ctx, uint8_t out_buf[PROTO_STATE_PAYLOAD_LEN]) {
     if (ctx == NULL || out_buf == NULL) {
         return;
     }
     memset(out_buf, 0, PROTO_STATE_PAYLOAD_LEN);
 
+    uint8_t disp_level = (ctx->state == GAME_STATE_IDLE) ? ctx->selected_level : ctx->level;
+    uint8_t disp_speed = ctx->speed_x10;
     uint16_t rem = count_remaining_obs(ctx);
+    if (ctx->state == GAME_STATE_IDLE) {
+        get_menu_level_preview(ctx, ctx->selected_level, &disp_speed, &rem);
+    }
+
+    uint8_t flags = 0u;
+    if (ctx->flash_dirty) {
+        flags |= STATE_FLAG_FLASH_DIRTY;
+    }
+    if (ctx->empty_notice_ms > 0u) {
+        flags |= STATE_FLAG_SLOT_EMPTY;
+    }
+
     out_buf[0] = (uint8_t)ctx->state;
-    out_buf[1] = ctx->level;
-    out_buf[2] = ctx->speed_x10;
+    out_buf[1] = disp_level;
+    out_buf[2] = disp_speed;
     out_buf[3] = (rem > 255u) ? 255u : (uint8_t)rem;
     out_buf[4] = (uint8_t)ctx->buff_type;
     put_u16_le(&out_buf[5], ctx->buff_remain_ms);
     put_u32_le(&out_buf[7], ctx->elapsed_ms);
     put_u16_le(&out_buf[11], ctx->bullets_fired);
     put_u16_le(&out_buf[13], ctx->hits);
-    out_buf[15] = ctx->flash_dirty ? 1u : 0u;
+    out_buf[15] = flags;
 
     /* Offset 16..31: mono_bitmap[16] */
     for (uint8_t y = 0u; y < GAME_H; ++y) {

@@ -3,6 +3,18 @@
 
 #include "types.h"
 
+#define GAME_MAX_OBSTACLES 64u
+
+typedef struct {
+    uint8_t x;
+    uint8_t y;
+    uint8_t w;
+    uint8_t h;
+    uint8_t hp;
+    uint8_t max_hp;
+    uint8_t active;
+} Obstacle_t;
+
 typedef struct {
     uint8_t x;
     uint8_t y;
@@ -17,15 +29,16 @@ typedef struct {
 
 typedef struct {
     GameState_t state;
-    uint8_t     level;          /* 1..3 built-in, 4..6 custom slots 0..2, 7 RAM preset */
-    uint8_t     selected_level;
+    uint8_t     level;          /* 1..3 built-in, 4..6 custom slots 0..2, 7 RAM preset, 8 endless */
+    uint8_t     selected_level; /* Menu selection: 1, 2, 3, 8(endless), 4(C1), 5(C2), 6(C3) */
     uint8_t     speed_x10;
+    uint16_t    empty_notice_ms;/* Non-zero while showing "NO" prompt for unset C1~C3 */
+    uint8_t     win_scroll_row; /* Vertical scroll offset for WIN banner */
 
     uint8_t     px;
     uint8_t     py;
 
-    uint8_t     obs_hp[GAME_H][GAME_W];
-    uint8_t     obs_damaged[GAME_H][GAME_W];
+    Obstacle_t  obstacles[GAME_MAX_OBSTACLES];
     Bullet_t    bullets[GAME_MAX_BULLETS];
     PowerUp_t   powerup;
 
@@ -44,6 +57,7 @@ typedef struct {
     uint32_t    drop_acc_ms;
     uint32_t    bullet_acc_ms;
     uint32_t    powerup_acc_ms;
+    uint32_t    powerup_spawn_acc_ms;
     uint32_t    move_repeat_ms;
     uint32_t    fire_cd_ms;
     uint32_t    state_timer_ms;
