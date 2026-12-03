@@ -1,0 +1,4 @@
+#ifndef THUNDER_FIGHTER_BSP_UART_H
+#define THUNDER_FIGHTER_BSP_UART_H
+
+#endif

@@ -1,0 +1,6 @@
+# Local Keil files and build output
+*.uvguix.*
+*.uvoptx
+/mcu/MDK-ARM/ThunderFighter/
+/mcu/MDK-ARM/Listings/
+/mcu/MDK-ARM/Objects/

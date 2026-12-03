@@ -1,0 +1,4 @@
+#ifndef THUNDER_FIGHTER_APP_GAME_H
+#define THUNDER_FIGHTER_APP_GAME_H
+
+#endif
