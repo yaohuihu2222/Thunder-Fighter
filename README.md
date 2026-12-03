@@ -56,25 +56,25 @@ Thunder-Fighter/
 │   ├── MDK-ARM/             # Keil 工程
 │   ├── bsp/                 # 硬件驱动（matrix / keypad / uart / flash）
 │   ├── app/                 # 游戏逻辑与通信协议（types.h / game.[ch] / protocol.[ch]）
-│   └── tests/               # 本机单元测试与桌面仿真试玩（直接运行 C 固件）
-└── host/                    # Python 上位机工程（待补充）
+│   └── tests/               # 本机 C99 单元测试（test_app.c）
+└── host/                    # Python (PySide6) 上位机工程（含 C 仿真桥接与 RL 接口）
 ```
 
 ---
 
 ## 本机测试与桌面仿真
 
-`mcu/app/` 不依赖硬件外设，可在本机直接编译测试与交互试玩（需安装 `gcc` 与 Python 3，无需额外 Python 第三方库）。
+`mcu/app/` 不依赖硬件外设，可在本机直接编译测试并与上位机联动仿真（C99 单元测试需安装 `gcc`）。
 
-### 1. 运行桌面仿真试玩
+### 1. 运行上位机与实时仿真试玩
 
-直接编译并调用真实 `mcu/app/game.c` 与 `protocol.c` 源码，修改 C 代码后重新运行会自动重编：
+直接由上位机增量编译并驱动真实 `mcu/app/game.c` 与 `protocol.c` 源码（支持 `1/2/3/∞/C1~C3` 选关、串口 `115200 8N1`、双视图、预设与 `8×8` 三槽位画板、CSV 导出与 RL 接口）：
 
 ```powershell
-python mcu/tests/play_sim.py
+python host/main.py
 ```
 
-按键说明：`A/D` 或 `←/→` 选关，`WASD`/方向键移动，`Space`/`J` 发射，`Enter` 开始，`P` 暂停，`R` 重开，`Esc` 退出。
+按键说明：`A/D` 或 `←/→` 在主界面选关，`Space`/`Enter` 进入游戏，`WASD`/方向键四向移动，`Space` 发射；也支持界面按钮操作。
 
 ### 2. 运行单元测试与 ARM 编译检查
 

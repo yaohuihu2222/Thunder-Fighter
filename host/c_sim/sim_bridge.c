@@ -1,5 +1,5 @@
-#include "../app/game.h"
-#include "../app/protocol.h"
+#include "game.h"
+#include "protocol.h"
 
 #include <string.h>
 
@@ -39,6 +39,15 @@ SIM_API int sim_poll_save_flash(uint8_t *out96) {
     }
     Game_ExportFlashData(&g_game, out96);
     return 1;
+}
+
+SIM_API void sim_get_flash_data(uint8_t *out96) {
+    Game_ExportFlashData(&g_game, out96);
+}
+
+SIM_API void sim_get_player_xy(uint8_t *out2) {
+    out2[0] = g_game.px;
+    out2[1] = g_game.py;
 }
 
 SIM_API void sim_tick(uint32_t dt_ms, uint16_t hw_keys, uint8_t pc_keys) {

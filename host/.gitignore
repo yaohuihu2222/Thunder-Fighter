@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.pytest_tmp/
+.sim_flash.json
+c_sim/build/
+*.dll
+*.so
+*.bin
