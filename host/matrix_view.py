@@ -1,4 +1,4 @@
-"""16x8 LED matrix simulation widget supporting monochrome and layered color views."""
+"""16x8 LED matrix simulation widget supporting monochrome and 8-layer color views."""
 
 from __future__ import annotations
 
@@ -15,20 +15,21 @@ class MatrixCanvas(QWidget):
     """QPainter canvas drawing a 16x8 LED dot matrix with X/Y axis labels."""
 
     _MONO_COLORS = {
-        0: QColor("#251618"),
-        1: QColor("#8A2424"),
-        2: QColor("#D93829"),
-        3: QColor("#FF4D38"),
+        0: QColor("#20232A"),
+        1: QColor("#6E2020"),
+        2: QColor("#C93434"),
+        3: QColor("#FF3B3B"),
     }
 
     _LAYER_COLORS = {
         int(CellType.EMPTY): QColor("#1B2028"),
-        int(CellType.OBSTACLE_1HP): QColor("#F59E0B"),
-        int(CellType.OBSTACLE_2HP): QColor("#EF4444"),
-        int(CellType.BULLET): QColor("#FDE047"),
-        int(CellType.PLAYER): QColor("#38BDF8"),
-        int(CellType.POWERUP_TRIPLE): QColor("#A855F7"),
-        int(CellType.POWERUP_RAPID): QColor("#22C55E"),
+        int(CellType.PLAYER): QColor("#22D3EE"),
+        int(CellType.BULLET): QColor("#FACC15"),
+        int(CellType.OBSTACLE_NORMAL): QColor("#F97316"),
+        int(CellType.OBSTACLE_ARMOR_FULL): QColor("#E879F9"),
+        int(CellType.OBSTACLE_ARMOR_DAMAGED): QColor("#7E22CE"),
+        int(CellType.POWERUP): QColor("#4ADE80"),
+        int(CellType.TEXT): QColor("#38BDF8"),
     }
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
@@ -73,7 +74,6 @@ class MatrixCanvas(QWidget):
             origin_x = margin_left + (avail_w - grid_w) / 2.0
             origin_y = margin_top + (avail_h - grid_h) / 2.0
 
-            # Draw X (0..7) and Y (0..15) axis coordinates
             font = QFont()
             font.setPointSize(8)
             painter.setFont(font)
@@ -87,11 +87,9 @@ class MatrixCanvas(QWidget):
                 rect = QRectF(origin_x - 24, origin_y + y * cell, 20, cell)
                 painter.drawText(rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, str(y))
 
-            # Draw LED cells
             grid = self._state.gray_grid if self._view_mode == "mono" else self._state.layer_grid
             palette = self._MONO_COLORS if self._view_mode == "mono" else self._LAYER_COLORS
-            border_pen = QPen(QColor("#0B0F14"), 1.0)
-            painter.setPen(border_pen)
+            painter.setPen(QPen(QColor("#0B0F14"), 1.0))
 
             radius = cell * 0.38
             for y in range(min(ROWS, len(grid))):
@@ -126,6 +124,7 @@ class MatrixView(QWidget):
         legend_layout.setSpacing(8)
         self._legend_label = QLabel(self._legend_text("color"), self)
         self._legend_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._legend_label.setWordWrap(True)
         self._legend_label.setStyleSheet("color: #CBD5E1; font-size: 11px;")
         legend_layout.addWidget(self._legend_label)
         layout.addWidget(self._legend_row)
@@ -144,5 +143,5 @@ class MatrixView(QWidget):
     @staticmethod
     def _legend_text(mode: str) -> str:
         if mode == "mono":
-            return "物理单色伪灰度：暗灭=空 | 低亮=子弹 | 中亮=1血障碍 | 高亮=飞机/装甲/道具"
-        return "分层图例：蓝=飞机 | 橙=1血障碍 | 红=2血装甲 | 黄=子弹 | 紫=三列齐射 | 绿=快速发射"
+            return "物理单色伪灰度：暗灭=空 | 暗闪=受损装甲 | 中亮=障碍 | 高亮=飞机/子弹/道具(快闪)"
+        return "分层图例：青=飞机 | 黄=子弹 | 橙=1×1障碍 | 粉=满血2×2 | 紫=受损2×2 | 绿=道具 | 蓝=字符"

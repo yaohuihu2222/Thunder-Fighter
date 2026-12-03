@@ -1,23 +1,32 @@
-"""Headless local game simulator and RL-friendly environment for Thunder-Fighter.
+"""Headless simulator and RL environment backed by the real C99 MCU firmware.
 
-Zero Qt dependency. Provides:
-- ``LocalSimulator.reset()`` / ``LocalSimulator.step(action_mask, dt_s)`` for RL
-- Full game state machine (3 levels + WIN bitmap + custom 8x8 level + virtual Flash)
-- 4-way movement, 1-HP / 2-HP armored obstacles, powerups (Triple / Rapid)
-- ``generate_random_level_8x8()`` for one-click random obstacle pattern generation
+Zero Qt dependency. Automatically compiles ``mcu/app/game.c`` + ``protocol.c`` +
+``host/c_sim/sim_bridge.c`` via ``gcc`` so local simulation, RL training, and
+STM32 hardware behave identically. Falls back to a pure-Python engine if ``gcc``
+or ``mcu/app/`` is unavailable.
 """
 
 from __future__ import annotations
 
 from copy import deepcopy
+import ctypes
 from dataclasses import dataclass
-import json
 from pathlib import Path
 import random
+import shutil
+import struct
+import subprocess
+import sys
+import time
 from typing import Any, Optional
 
 from serial_link import (
     COLS,
+    FLASH_MAGIC,
+    FLASH_VERSION,
+    LEVEL_ENDLESS,
+    LEVEL_RAM_PRESET,
+    PROTO_FLASH_PAYLOAD_LEN,
     ROWS,
     CellType,
     ControlCmd,
@@ -25,41 +34,26 @@ from serial_link import (
     GameStatus,
     KeyMask,
     LevelStats,
+    ObsType,
     PresetConfig,
+    ThunderProtocolCodec,
+    crc32_ieee,
+    decode_flash_payload,
+    decode_result_payload,
+    decode_state_payload,
+    encode_grid_8x8,
+    layer_to_gray,
 )
 
-# 16 rows x 8 cols pixel bitmap displaying "WIN" across top/middle/bottom bands.
-_WIN_BITMAP: list[str] = [
-    "........",
-    ".X...X..",
-    ".X...X..",
-    ".X.X.X..",
-    ".XX.XX..",
-    ".X...X..",
-    "........",
-    "...X....",
-    "...X....",
-    "...X....",
-    "........",
-    ".X...X..",
-    ".XX..X..",
-    ".X.X.X..",
-    ".X..XX..",
-    ".X...X..",
-]
+_HOST_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _HOST_DIR.parent
+_APP_DIR = _REPO_ROOT / "mcu" / "app"
+_C_SIM_DIR = _HOST_DIR / "c_sim"
+_BUILD_DIR = _C_SIM_DIR / "build"
+_DLL_NAME = "thunder_sim.dll" if sys.platform == "win32" else "libthunder_sim.so"
+_DLL_PATH = _BUILD_DIR / _DLL_NAME
 
-
-@dataclass
-class _Bullet:
-    x: int
-    y: int
-
-
-@dataclass
-class _Powerup:
-    x: int
-    y: int
-    kind: CellType  # POWERUP_TRIPLE or POWERUP_RAPID
+_C_LIB_CACHE: Optional[ctypes.CDLL] = None
 
 
 def generate_random_level_8x8(
@@ -70,7 +64,6 @@ def generate_random_level_8x8(
     r = rng or random.Random()
     grid = [[0 for _ in range(COLS)] for _ in range(8)]
 
-    # Place 1 or 2 blocks of 2x2 obstacles in upper rows (rows 0..4).
     num_blocks = r.randint(1, 2)
     for _ in range(num_blocks):
         bx = r.randint(0, COLS - 2)
@@ -80,7 +73,6 @@ def generate_random_level_8x8(
             for dx in range(2):
                 grid[by + dy][bx + dx] = hp
 
-    # Scatter 1x1 obstacles in rows 0..6 (leave row 7 light for safe initial clearance).
     target_singles = r.randint(6, 12)
     for _ in range(target_singles):
         x = r.randint(0, COLS - 1)
@@ -88,69 +80,431 @@ def generate_random_level_8x8(
         if grid[y][x] == 0:
             grid[y][x] = 2 if (include_armor and r.random() < 0.30) else 1
 
-    # Guarantee at least one obstacle exists.
     if sum(1 for row in grid for v in row if v > 0) == 0:
         grid[1][3] = 1
         grid[1][4] = 2 if include_armor else 1
     return grid
 
 
-class LocalSimulator:
-    """Deterministic/seeded Thunder-Fighter simulator & RL environment prototype."""
+def _load_c_sim_library() -> Optional[ctypes.CDLL]:
+    """Incrementally compile and load ``thunder_sim.dll`` if gcc & mcu/app exist."""
+    global _C_LIB_CACHE
+    if _C_LIB_CACHE is not None:
+        return _C_LIB_CACHE
 
-    MOVE_COOLDOWN_S = 0.10
-    FIRE_COOLDOWN_NORMAL_S = 0.28
-    FIRE_COOLDOWN_RAPID_S = 0.12
-    BULLET_STEP_S = 0.08
-    POWERUP_DROP_STEP_S = 0.45
-    POWERUP_DURATION_S = 6.0
-    WIN_DISPLAY_S = 2.5
+    sources = [
+        _APP_DIR / "game.c",
+        _APP_DIR / "protocol.c",
+        _C_SIM_DIR / "sim_bridge.c",
+    ]
+    headers = [
+        _APP_DIR / "types.h",
+        _APP_DIR / "game.h",
+        _APP_DIR / "protocol.h",
+    ]
+    if not all(p.exists() for p in sources + headers):
+        return None
+
+    gcc_exe = shutil.which("gcc")
+    if gcc_exe is None and not _DLL_PATH.exists():
+        return None
+
+    try:
+        if gcc_exe is not None:
+            _BUILD_DIR.mkdir(parents=True, exist_ok=True)
+            newest_src = max(p.stat().st_mtime for p in sources + headers)
+            if not _DLL_PATH.exists() or _DLL_PATH.stat().st_mtime < newest_src:
+                cmd = [
+                    gcc_exe,
+                    "-shared",
+                    "-O2",
+                    "-std=c99",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    f"-I{_APP_DIR}",
+                    *[str(s) for s in sources],
+                    "-o",
+                    str(_DLL_PATH),
+                ]
+                subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if not _DLL_PATH.exists():
+            return None
+
+        lib = ctypes.CDLL(str(_DLL_PATH))
+        lib.sim_init.argtypes = [ctypes.c_uint32]
+        lib.sim_load_flash.argtypes = [ctypes.c_char_p]
+        lib.sim_poll_save_flash.argtypes = [ctypes.c_char_p]
+        lib.sim_poll_save_flash.restype = ctypes.c_int
+        lib.sim_get_flash_data.argtypes = [ctypes.c_char_p]
+        lib.sim_get_player_xy.argtypes = [ctypes.c_char_p]
+        lib.sim_tick.argtypes = [ctypes.c_uint32, ctypes.c_uint16, ctypes.c_uint8]
+        lib.sim_cmd.argtypes = [ctypes.c_uint8, ctypes.c_uint8]
+        lib.sim_feed_proto.argtypes = [ctypes.c_char_p, ctypes.c_uint16, ctypes.c_uint32]
+        lib.sim_get_gray.argtypes = [ctypes.c_char_p]
+        lib.sim_get_state_payload.argtypes = [ctypes.c_char_p]
+        lib.sim_pop_result.argtypes = [ctypes.c_char_p]
+        lib.sim_pop_result.restype = ctypes.c_int
+        _C_LIB_CACHE = lib
+        return lib
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Fallback Backend (used only when gcc/mcu/app is absent)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _PyObs:
+    x: int
+    y: int
+    w: int
+    h: int
+    hp: int
+    max_hp: int
+
+
+@dataclass
+class _PyBullet:
+    x: int
+    y: int
+
+
+class _PythonFallbackBackend:
+    """Lightweight pure-Python mirror of Dai Haoyu's game rules for non-gcc hosts."""
+
+    def __init__(self, seed: int) -> None:
+        self._rng = random.Random(seed)
+        self._status = GameStatus.IDLE
+        self._selected_level = 1
+        self._level = 1
+        self._speed_x10 = 10
+        self._px, self._py = 3, ROWS - 1
+        self._obstacles: list[_PyObs] = []
+        self._bullets: list[_PyBullet] = []
+        self._elapsed_ms = 0
+        self._bullets_fired = 0
+        self._hits = 0
+        self._drop_acc_ms = 0
+        self._bullet_acc_ms = 0
+        self._move_cd_ms = 0
+        self._fire_cd_ms = 0
+        self._prev_mask = 0
+        self._active_cfg = PresetConfig(1, "预设1", ObsType.MIX, 1.0, 15)
+        self._slots: list[dict[str, Any]] = [
+            {"valid": 0, "obs_type": 3, "speed_x10": 15, "total_obs": 0, "pattern": bytes(8), "armor": bytes(8)}
+            for _ in range(3)
+        ]
+        self._records: list[dict[str, int]] = [
+            {"best_ms": 0, "best_bullets": 0, "valid": 0} for _ in range(3)
+        ]
+        self._flash_dirty = False
+        self._pending_result: Optional[bytes] = None
+        self._empty_notice_ms = 0
+
+    def load_flash(self, raw96: bytes) -> None:
+        if len(raw96) != PROTO_FLASH_PAYLOAD_LEN:
+            return
+        parsed = decode_flash_payload(raw96)
+        if not parsed["valid"]:
+            return
+        for idx in range(3):
+            sl = parsed["slots"][idx]
+            p, a, cnt = encode_grid_8x8(sl.grid_8x8)
+            self._slots[idx] = {
+                "valid": 1 if sl.valid else 0,
+                "obs_type": int(sl.obs_type),
+                "speed_x10": max(5, min(50, int(round(sl.drop_speed_rps * 10)))),
+                "total_obs": cnt,
+                "pattern": p,
+                "armor": a,
+            }
+        for idx in range(3):
+            rec = parsed["records"].get(idx + 1)
+            if rec is not None:
+                self._records[idx] = {
+                    "best_ms": int(rec.elapsed_s * 1000),
+                    "best_bullets": rec.bullets_fired,
+                    "valid": 1,
+                }
+
+    def export_flash(self) -> bytes:
+        buf = bytearray(PROTO_FLASH_PAYLOAD_LEN)
+        struct.pack_into("<IHH", buf, 0, FLASH_MAGIC, FLASH_VERSION, 0)
+        for idx, sl in enumerate(self._slots):
+            base = 8 + idx * 20
+            buf[base : base + 4] = bytes([sl["valid"], sl["obs_type"], sl["speed_x10"], sl["total_obs"]])
+            buf[base + 4 : base + 12] = sl["pattern"]
+            buf[base + 12 : base + 20] = sl["armor"]
+        for idx, rec in enumerate(self._records):
+            struct.pack_into("<IHBB", buf, 68 + idx * 8, rec["best_ms"], rec["best_bullets"], rec["valid"], 0)
+        struct.pack_into("<I", buf, 92, crc32_ieee(bytes(buf[:92])))
+        return bytes(buf)
+
+    def poll_save_flash(self) -> Optional[bytes]:
+        if not self._flash_dirty:
+            return None
+        self._flash_dirty = False
+        return self.export_flash()
+
+    def apply_cmd(self, cmd: int, arg: int) -> None:
+        if cmd == ControlCmd.START:
+            if self._status == GameStatus.PAUSED:
+                self._status = GameStatus.RUNNING
+            elif self._status == GameStatus.IDLE:
+                self._start_level(self._selected_level)
+            else:
+                self._status = GameStatus.IDLE
+        elif cmd == ControlCmd.PAUSE_RESUME:
+            if self._status == GameStatus.RUNNING:
+                self._status = GameStatus.PAUSED
+            elif self._status == GameStatus.PAUSED:
+                self._status = GameStatus.RUNNING
+        elif cmd == ControlCmd.RESTART:
+            self._start_level(self._level)
+        elif cmd == ControlCmd.EXIT:
+            self._status = GameStatus.IDLE
+            self._obstacles.clear()
+            self._bullets.clear()
+        elif cmd == ControlCmd.LOAD_LEVEL:
+            self._start_level(arg)
+
+    def apply_level_cfg(self, payload: bytes) -> None:
+        slot_action, valid, obs_type, spd_x10, total_obs = payload[:5]
+        pattern, armor = payload[5:13], payload[13:21]
+        slot = slot_action & 0x7F
+        start_now = bool(slot_action & 0x80)
+        if slot < 3:
+            self._slots[slot] = {
+                "valid": valid,
+                "obs_type": obs_type,
+                "speed_x10": spd_x10,
+                "total_obs": total_obs,
+                "pattern": pattern,
+                "armor": armor,
+            }
+            self._flash_dirty = True
+            if start_now and valid:
+                self._start_level(4 + slot)
+        elif slot == 0x7F and valid:
+            self._active_cfg = PresetConfig(0, "RAM预设", ObsType(obs_type), spd_x10 / 10.0, total_obs)
+            self._speed_x10 = spd_x10
+            if start_now:
+                self._start_level(LEVEL_RAM_PRESET)
+
+    def _start_level(self, lv: int) -> None:
+        self._obstacles.clear()
+        self._bullets.clear()
+        self._px, self._py = 3, ROWS - 1
+        self._elapsed_ms = 0
+        self._bullets_fired = 0
+        self._hits = 0
+        self._drop_acc_ms = 0
+        self._level = lv
+        if lv in (1, 2, 3):
+            self._speed_x10 = 10 + (lv - 1) * 5
+            self._spawn_random(12 + lv * 3, ObsType.MIX)
+        elif lv == LEVEL_ENDLESS:
+            self._speed_x10 = 10
+            self._spawn_random(10, ObsType.MIX)
+        elif lv in (4, 5, 6):
+            sl = self._slots[lv - 4]
+            if not sl["valid"]:
+                self._empty_notice_ms = 1000
+                self._status = GameStatus.IDLE
+                return
+            self._speed_x10 = sl["speed_x10"]
+            for y in range(8):
+                for x in range(COLS):
+                    if sl["pattern"][y] & (1 << x):
+                        hp = 2 if (sl["armor"][y] & (1 << x)) else 1
+                        self._obstacles.append(_PyObs(x, y, 1, 1, hp, hp))
+        elif lv == LEVEL_RAM_PRESET:
+            self._speed_x10 = max(5, min(50, int(round(self._active_cfg.drop_speed_rps * 10))))
+            self._spawn_random(self._active_cfg.total_obs, self._active_cfg.obs_type)
+        self._status = GameStatus.RUNNING
+
+    def _spawn_random(self, count: int, obs_type: ObsType) -> None:
+        for _ in range(min(count, 12)):
+            is_2x2 = obs_type == ObsType.ONLY_2X2 or (obs_type == ObsType.MIX and self._rng.random() < 0.3)
+            if is_2x2:
+                self._obstacles.append(_PyObs(self._rng.randint(0, COLS - 2), self._rng.randint(0, 3), 2, 2, 2, 2))
+            else:
+                self._obstacles.append(_PyObs(self._rng.randint(0, COLS - 1), self._rng.randint(0, 5), 1, 1, 1, 1))
+
+    def tick(self, dt_ms: int, pc_mask: int) -> None:
+        self._empty_notice_ms = max(0, self._empty_notice_ms - dt_ms)
+        if self._status == GameStatus.IDLE:
+            rising = pc_mask & ~self._prev_mask
+            self._prev_mask = pc_mask
+            order = [1, 2, 3, LEVEL_ENDLESS, 4, 5, 6]
+            idx = order.index(self._selected_level) if self._selected_level in order else 0
+            if rising & int(KeyMask.LEFT):
+                self._selected_level = order[(idx - 1) % len(order)]
+            elif rising & int(KeyMask.RIGHT):
+                self._selected_level = order[(idx + 1) % len(order)]
+            elif rising & int(KeyMask.FIRE):
+                self._start_level(self._selected_level)
+            return
+
+        self._prev_mask = pc_mask
+        if self._status != GameStatus.RUNNING:
+            return
+
+        self._elapsed_ms += dt_ms
+        self._move_cd_ms = max(0, self._move_cd_ms - dt_ms)
+        self._fire_cd_ms = max(0, self._fire_cd_ms - dt_ms)
+
+        if self._move_cd_ms == 0:
+            dx = (-1 if (pc_mask & KeyMask.LEFT) else 0) + (1 if (pc_mask & KeyMask.RIGHT) else 0)
+            dy = (-1 if (pc_mask & KeyMask.UP) else 0) + (1 if (pc_mask & KeyMask.DOWN) else 0)
+            if dx or dy:
+                self._px = max(0, min(COLS - 1, self._px + dx))
+                self._py = max(3, min(ROWS - 1, self._py + dy))
+                self._move_cd_ms = 140
+
+        if (pc_mask & KeyMask.FIRE) and self._fire_cd_ms == 0:
+            if self._py >= 2:
+                self._bullets.append(_PyBullet(self._px, self._py - 2))
+                self._bullets_fired += 1
+            self._fire_cd_ms = 320
+
+        self._bullet_acc_ms += dt_ms
+        while self._bullet_acc_ms >= 60:
+            self._bullet_acc_ms -= 60
+            kept: list[_PyBullet] = []
+            for b in self._bullets:
+                b.y -= 1
+                if b.y < 0:
+                    continue
+                hit_obs = next((o for o in self._obstacles if o.x <= b.x < o.x + o.w and o.y <= b.y < o.y + o.h), None)
+                if hit_obs is not None:
+                    hit_obs.hp -= 1
+                    if hit_obs.hp <= 0:
+                        self._obstacles.remove(hit_obs)
+                        self._hits += 1
+                else:
+                    kept.append(b)
+            self._bullets = kept
+
+        if not self._obstacles:
+            if self._level == LEVEL_ENDLESS:
+                self._spawn_random(8, ObsType.MIX)
+            else:
+                self._status = GameStatus.WIN
+                self._pending_result = struct.pack(
+                    "<BBBBIHH", self._level, 2 if self._level == 3 else 1, self._speed_x10, 0, self._elapsed_ms, self._bullets_fired, self._hits
+                )
+                return
+
+        self._drop_acc_ms += dt_ms
+        interval_ms = max(100, int(10000 / max(5, self._speed_x10)))
+        while self._drop_acc_ms >= interval_ms:
+            self._drop_acc_ms -= interval_ms
+            for o in self._obstacles:
+                o.y += 1
+                if o.y + o.h - 1 >= ROWS - 1:
+                    self._status = GameStatus.GAME_OVER
+                    self._pending_result = struct.pack(
+                        "<BBBBIHH", self._level, 0, self._speed_x10, 0, self._elapsed_ms, self._bullets_fired, self._hits
+                    )
+                    return
+
+    def build_state_payload(self) -> bytes:
+        buf = bytearray(96)
+        disp_lv = self._selected_level if self._status == GameStatus.IDLE else self._level
+        flags = (0x01 if self._flash_dirty else 0) | (0x02 if self._empty_notice_ms > 0 else 0)
+        struct.pack_into(
+            "<BBBBBH I H H B",
+            buf,
+            0,
+            int(self._status.value),
+            disp_lv,
+            self._speed_x10,
+            min(255, len(self._obstacles)),
+            0,
+            0,
+            self._elapsed_ms,
+            self._bullets_fired,
+            self._hits,
+            flags,
+        )
+        layer = [[0 for _ in range(COLS)] for _ in range(ROWS)]
+        for o in self._obstacles:
+            ct = int(CellType.OBSTACLE_NORMAL) if o.max_hp == 1 else (
+                int(CellType.OBSTACLE_ARMOR_FULL) if o.hp == o.max_hp else int(CellType.OBSTACLE_ARMOR_DAMAGED)
+            )
+            for dy in range(o.h):
+                for dx in range(o.w):
+                    if 0 <= o.y + dy < ROWS and 0 <= o.x + dx < COLS:
+                        layer[o.y + dy][o.x + dx] = ct
+        for b in self._bullets:
+            if 0 <= b.y < ROWS and 0 <= b.x < COLS:
+                layer[b.y][b.x] = int(CellType.BULLET)
+        for wx in (self._px - 1, self._px, self._px + 1):
+            if 0 <= wx < COLS:
+                layer[self._py][wx] = int(CellType.PLAYER)
+        if self._py - 1 >= 0:
+            layer[self._py - 1][self._px] = int(CellType.PLAYER)
+        for y in range(ROWS):
+            row_bits = 0
+            for x in range(COLS):
+                if layer[y][x] > 0:
+                    row_bits |= 1 << x
+            buf[16 + y] = row_bits
+            for k in range(4):
+                buf[32 + y * 4 + k] = (layer[y][2 * k] & 0x0F) | ((layer[y][2 * k + 1] & 0x0F) << 4)
+        return bytes(buf)
+
+    def pop_result(self) -> Optional[bytes]:
+        r = self._pending_result
+        self._pending_result = None
+        return r
+
+
+# ---------------------------------------------------------------------------
+# Unified LocalSimulator & RL Environment
+# ---------------------------------------------------------------------------
+
+class LocalSimulator:
+    """RL-friendly simulator backed by ``mcu/app/`` C99 firmware (or Python fallback)."""
 
     def __init__(
         self,
         flash_path: Optional[str | Path] = None,
         seed: Optional[int] = None,
+        use_c_backend: bool = True,
     ) -> None:
-        self._rng = random.Random(seed)
+        self._seed = int(seed if seed is not None else (int(time.time()) & 0xFFFFFFFF) or 42)
         self._flash_path = (
             Path(flash_path)
             if flash_path is not None
-            else Path(__file__).resolve().parent / ".sim_flash.json"
+            else _BUILD_DIR / "sim_flash.bin"
         )
-        self._preset = PresetConfig(
-            preset_id=1,
-            name="预设1: 新手 (1×1)",
-            obstacle_type="1x1",
-            drop_speed_rps=0.8,
-        )
-        self._status = GameStatus.IDLE
-        self._level = 1
-        self._is_custom_level = False
-        self._custom_grid_8x8: Optional[list[list[int]]] = None
-
-        self._obstacles: dict[tuple[int, int], int] = {}
-        self._bullets: list[_Bullet] = []
-        self._powerups: list[_Powerup] = []
-        self._player_x = 3
-        self._player_y = ROWS - 1
-
-        self._elapsed_s = 0.0
-        self._bullets_fired = 0
+        self._codec = ThunderProtocolCodec()
+        self._proto_clock_ms = 100
         self._level_records: dict[int, LevelStats] = {}
+        self._last_event = "主界面待机中（A/D 选关，Space/点击开始）"
 
-        self._active_powerup = ""
-        self._powerup_remain_s = 0.0
+        self._lib = _load_c_sim_library() if use_c_backend else None
+        self._py: Optional[_PythonFallbackBackend] = None
 
-        self._drop_accum_s = 0.0
-        self._move_cd_s = 0.0
-        self._fire_cd_s = 0.0
-        self._bullet_accum_s = 0.0
-        self._powerup_accum_s = 0.0
-        self._win_timer_s = 0.0
-        self._last_event = "待机中（点击开始或调用 reset()）"
+        if self._lib is not None:
+            self._lib.sim_init(self._seed)
+            if self._flash_path.exists() and self._flash_path.stat().st_size == PROTO_FLASH_PAYLOAD_LEN:
+                self._lib.sim_load_flash(self._flash_path.read_bytes())
+        else:
+            self._py = _PythonFallbackBackend(self._seed)
+            if self._flash_path.exists() and self._flash_path.stat().st_size == PROTO_FLASH_PAYLOAD_LEN:
+                self._py.load_flash(self._flash_path.read_bytes())
+
+    @property
+    def using_c_backend(self) -> bool:
+        return self._lib is not None
 
     # ------------------------------------------------------------------
-    # RL & Public Inspection Interface
+    # RL & Inspection Interface
     # ------------------------------------------------------------------
 
     def reset(
@@ -159,458 +513,245 @@ class LocalSimulator:
         preset: Optional[PresetConfig] = None,
         custom_grid: Optional[list[list[int]]] = None,
     ) -> GameState:
-        """Reset simulation into active RUNNING state and return initial GameState."""
-        if preset is not None:
-            self._preset = deepcopy(preset)
-        self._level_records = {}
-        self._active_powerup = ""
-        self._powerup_remain_s = 0.0
-        self._win_timer_s = 0.0
-
+        """Reset into an active RUNNING session and return initial GameState."""
+        self._level_records.clear()
         if custom_grid is not None:
-            self._is_custom_level = True
-            self._custom_grid_8x8 = self._normalize_8x8(custom_grid)
-            self._level = 0
-            self._setup_level(0, self._custom_grid_8x8)
-            self._last_event = "已加载 8x8 自定义关卡，游戏开始"
-        else:
-            self._is_custom_level = False
-            self._custom_grid_8x8 = None
-            clamped_level = max(1, min(3, int(level)))
-            self._level = clamped_level
-            self._setup_level(clamped_level)
-            self._last_event = f"第 {clamped_level} 关开始"
-
-        self._status = GameStatus.RUNNING
-        return self.get_state()
+            return self.load_custom_level(custom_grid, slot=0x7F, speed_rps=1.5, start_now=True)
+        if preset is not None:
+            return self.apply_preset(preset, start_now=True)
+        return self.handle_command(ControlCmd.LOAD_LEVEL, arg=int(level))
 
     def step(
         self,
         action_mask: int = 0,
-        dt_s: float = 0.05,
+        dt_s: float = 0.02,
     ) -> tuple[GameState, float, bool, dict[str, Any]]:
-        """Advance simulation by ``dt_s`` seconds under ``action_mask``.
+        """Advance simulation by ``dt_s`` seconds under ``action_mask``."""
+        dt_ms = max(1, int(round(float(dt_s) * 1000.0)))
+        before = self.get_state()
+        prev_hits = before.hits
 
-        Returns ``(state, reward, done, info)`` suitable for RL loops.
-        """
-        dt = max(0.0, float(dt_s))
-        mask = KeyMask(int(action_mask))
-        reward = 0.0
-        info: dict[str, Any] = {"event": "", "destroyed": 0, "hit_armor": 0}
-
-        if self._status == GameStatus.WIN:
-            self._win_timer_s += dt
-            if self._win_timer_s >= self.WIN_DISPLAY_S:
-                self._to_idle("通关展示完成，已返回待机")
-            state = self.get_state()
-            return state, 0.0, True, {"event": self._last_event}
-
-        if self._status != GameStatus.RUNNING:
-            state = self.get_state()
-            done = self._status in (GameStatus.WIN, GameStatus.GAME_OVER)
-            return state, 0.0, done, {"event": self._last_event}
-
-        self._elapsed_s += dt
-        self._move_cd_s = max(0.0, self._move_cd_s - dt)
-        self._fire_cd_s = max(0.0, self._fire_cd_s - dt)
-        if self._active_powerup:
-            self._powerup_remain_s = max(0.0, self._powerup_remain_s - dt)
-            if self._powerup_remain_s <= 0.0:
-                self._active_powerup = ""
-                self._last_event = "道具效果已结束"
-
-        # 1. Process player movement (4-way)
-        self._apply_movement(mask)
-        self._collect_powerups_at_player()
-
-        # 2. Process firing
-        if KeyMask.FIRE in mask and self._fire_cd_s <= 0.0:
-            self._fire_bullets()
-
-        # 3. Advance bullets & handle hits
-        self._bullet_accum_s += dt
-        while self._bullet_accum_s >= self.BULLET_STEP_S:
-            self._bullet_accum_s -= self.BULLET_STEP_S
-            r_hit, d_cnt, a_cnt = self._advance_bullets()
-            reward += r_hit
-            info["destroyed"] += d_cnt
-            info["hit_armor"] += a_cnt
-
-        # 4. Advance falling powerups
-        self._powerup_accum_s += dt
-        while self._powerup_accum_s >= self.POWERUP_DROP_STEP_S:
-            self._powerup_accum_s -= self.POWERUP_DROP_STEP_S
-            self._advance_powerups()
-
-        # 5. Check level clear before obstacle drop
-        if not self._obstacles:
-            done_clear, r_clear, ev = self._on_level_cleared()
-            reward += r_clear
-            info["event"] = ev
-            return self.get_state(), reward, done_clear, info
-
-        # 6. Drop obstacles according to current drop speed (rows/s)
-        drop_interval = 1.0 / max(0.1, self.current_drop_speed_rps())
-        self._drop_accum_s += dt
-        while self._drop_accum_s >= drop_interval:
-            self._drop_accum_s -= drop_interval
-            if self._drop_obstacles_one_row():
-                self._status = GameStatus.GAME_OVER
-                self._record_current_level(cleared=False)
-                self._last_event = f"第 {self._level_label()} 障碍触底，游戏失败"
-                info["event"] = self._last_event
-                reward -= 10.0
-                return self.get_state(), reward, True, info
+        if self._lib is not None:
+            self._lib.sim_tick(dt_ms, 0, int(action_mask) & 0x1F)
+            flash_buf = ctypes.create_string_buffer(PROTO_FLASH_PAYLOAD_LEN)
+            if self._lib.sim_poll_save_flash(flash_buf):
+                self._save_flash_bytes(flash_buf.raw)
+            res = self._poll_c_result()
+        else:
+            assert self._py is not None
+            self._py.tick(dt_ms, int(action_mask) & 0x1F)
+            raw_flash = self._py.poll_save_flash()
+            if raw_flash is not None:
+                self._save_flash_bytes(raw_flash)
+            raw_res = self._py.pop_result()
+            res = decode_result_payload(raw_res) if raw_res is not None else None
 
         state = self.get_state()
-        return state, reward, False, info
+        delta_hits = max(0, state.hits - prev_hits)
+        reward = float(delta_hits)
+        done = state.status in (GameStatus.WIN, GameStatus.GAME_OVER)
+        info: dict[str, Any] = {"event": "", "delta_hits": delta_hits, "result": res}
+
+        if res is not None:
+            lv = int(res["level"])
+            rec = LevelStats(
+                level=lv,
+                elapsed_s=float(res["elapsed_s"]),
+                bullets_fired=int(res["bullets_fired"]),
+                hits=int(res["hits"]),
+                cleared=bool(res["cleared"]),
+                is_new_record=bool(res["is_new_record"]),
+            )
+            self._level_records[lv] = rec
+            state.level_records = {k: deepcopy(v) for k, v in self._level_records.items()}
+            reward += 10.0 if res["cleared"] else -10.0
+            tag = "全通" if res["all_win"] else ("过关" if res["cleared"] else "失败")
+            rec_note = " [新纪录]" if res["is_new_record"] else ""
+            msg = f"结算: 关卡 {lv} {tag}{rec_note} | {rec.elapsed_s:.2f}s | {rec.bullets_fired}发 | 击破{rec.hits}个"
+            self._last_event = msg
+            state.last_event = msg
+            info["event"] = msg
+            done = True
+
+        return state, reward, done, info
 
     def get_observation_matrix(self) -> list[list[int]]:
-        """Return a fresh 16x8 integer grid of ``CellType`` values for RL."""
-        layer, _ = self._render_grids()
-        return layer
+        """Return a 16x8 integer matrix of ``CellType`` values for RL."""
+        return self.get_state().layer_grid
 
     def get_state(self) -> GameState:
-        """Return a snapshot ``GameState`` safe to pass across threads/signals."""
-        layer, gray = self._render_grids()
+        """Read current snapshot directly from C99 firmware (or Python fallback)."""
+        if self._lib is not None:
+            state_buf = ctypes.create_string_buffer(96)
+            gray_buf = ctypes.create_string_buffer(ROWS * COLS)
+            xy_buf = ctypes.create_string_buffer(2)
+            self._lib.sim_get_state_payload(state_buf)
+            self._lib.sim_get_gray(gray_buf)
+            self._lib.sim_get_player_xy(xy_buf)
+            parsed = decode_state_payload(state_buf.raw, gray_override=gray_buf.raw)
+            px, py = xy_buf.raw[0], xy_buf.raw[1]
+        else:
+            assert self._py is not None
+            parsed = decode_state_payload(self._py.build_state_payload())
+            px, py = self._py._px, self._py._py  # noqa: SLF001
+
         return GameState(
-            layer_grid=layer,
-            gray_grid=gray,
-            status=self._status,
-            level=self._level,
-            drop_speed_rps=round(self.current_drop_speed_rps(), 2),
-            remaining_obstacles=len(self._obstacles),
-            elapsed_s=round(self._elapsed_s, 2),
-            bullets_fired=self._bullets_fired,
+            layer_grid=parsed["layer_grid"],
+            gray_grid=parsed["gray_grid"],
+            status=parsed["status"],
+            level=parsed["level"],
+            drop_speed_rps=parsed["drop_speed_rps"],
+            remaining_obstacles=parsed["remaining_obstacles"],
+            elapsed_s=parsed["elapsed_s"],
+            bullets_fired=parsed["bullets_fired"],
+            hits=parsed["hits"],
             level_records={k: deepcopy(v) for k, v in self._level_records.items()},
-            active_powerup=self._active_powerup,
-            powerup_remain_s=round(self._powerup_remain_s, 1),
-            player_xy=(self._player_x, self._player_y),
+            active_powerup=parsed["active_powerup"],
+            powerup_remain_s=parsed["powerup_remain_s"],
+            player_xy=(int(px), int(py)),
+            flags=parsed["flags"],
+            slot_empty=parsed["slot_empty"],
             last_event=self._last_event,
         )
 
     # ------------------------------------------------------------------
-    # Control, Preset, Custom Level & Virtual Flash Commands
+    # Command, Preset, Custom Level & Flash Persistence
     # ------------------------------------------------------------------
 
-    def handle_command(self, cmd: ControlCmd) -> GameState:
+    def handle_command(self, cmd: ControlCmd, arg: int = 0) -> GameState:
+        if self._lib is not None:
+            self._lib.sim_cmd(int(cmd), int(arg))
+            res = self._poll_c_result()
+            if res is not None:
+                self._level_records[res["level"]] = LevelStats(
+                    level=res["level"],
+                    elapsed_s=res["elapsed_s"],
+                    bullets_fired=res["bullets_fired"],
+                    hits=res["hits"],
+                    cleared=res["cleared"],
+                    is_new_record=res["is_new_record"],
+                )
+        else:
+            assert self._py is not None
+            self._py.apply_cmd(int(cmd), int(arg))
+
+        state = self.get_state()
         if cmd == ControlCmd.START:
-            if self._status == GameStatus.PAUSED:
-                self._status = GameStatus.RUNNING
-                self._last_event = "游戏继续"
-            elif self._status in (GameStatus.IDLE, GameStatus.WIN, GameStatus.GAME_OVER):
-                return self.reset(level=1)
+            self._last_event = "已发送开始/继续指令"
         elif cmd == ControlCmd.PAUSE_RESUME:
-            if self._status == GameStatus.RUNNING:
-                self._status = GameStatus.PAUSED
-                self._last_event = "游戏已暂停"
-            elif self._status == GameStatus.PAUSED:
-                self._status = GameStatus.RUNNING
-                self._last_event = "游戏继续"
+            self._last_event = "已暂停" if state.status == GameStatus.PAUSED else "已继续"
         elif cmd == ControlCmd.RESTART:
-            if self._is_custom_level and self._custom_grid_8x8 is not None:
-                return self.reset(custom_grid=self._custom_grid_8x8)
-            return self.reset(level=1)
+            self._last_event = "已重新开始当前关卡"
         elif cmd == ControlCmd.EXIT:
-            self._to_idle("已退出当前对局，返回待机")
+            self._last_event = "已返回主界面"
+        elif cmd == ControlCmd.LOAD_LEVEL:
+            self._last_event = (
+                "该自定义槽位未设置，请先写入 C1~C3"
+                if state.slot_empty
+                else f"已切换至关卡 {arg}"
+            )
+        state.last_event = self._last_event
+        return state
+
+    def apply_preset(self, preset: PresetConfig, start_now: bool = False) -> GameState:
+        frame = self._codec.encode_preset(preset, start_now=start_now)
+        self._feed_proto_frame(frame)
+        self._last_event = f"预设已下发: {preset.name} ({preset.drop_speed_rps:.1f} 行/s)"
         return self.get_state()
 
-    def apply_preset(self, preset: PresetConfig) -> None:
-        self._preset = deepcopy(preset)
-        self._last_event = f"预设已更新: {preset.name} ({preset.drop_speed_rps:.1f} 行/s)"
-        # If idling, refresh sample preview obstacles? Keep idle clean; if running, new speed applies immediately.
+    def load_custom_level(
+        self,
+        grid_8x8: list[list[int]],
+        slot: int = 0,
+        speed_rps: float = 1.5,
+        start_now: bool = True,
+    ) -> GameState:
+        frame = self._codec.encode_custom_level(
+            grid_8x8, slot=slot, speed_rps=speed_rps, start_now=start_now
+        )
+        self._feed_proto_frame(frame)
+        self._persist_flash_if_dirty()
+        self._last_event = "已下发 8x8 自定义关卡"
+        return self.get_state()
 
-    def load_custom_level(self, grid_8x8: list[list[int]]) -> GameState:
-        return self.reset(custom_grid=grid_8x8)
-
-    def flash_write(self, grid_8x8: list[list[int]]) -> bool:
-        normalized = self._normalize_8x8(grid_8x8)
-        self._flash_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"grid_8x8": normalized}
-        self._flash_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        self._last_event = "已烧录 8x8 图案至虚拟 Flash"
+    def flash_write(
+        self,
+        grid_8x8: list[list[int]],
+        slot: int = 0,
+        speed_rps: float = 1.5,
+        start_now: bool = False,
+    ) -> bool:
+        frame = self._codec.encode_flash_write(
+            grid_8x8, slot=slot, speed_rps=speed_rps, start_now=start_now
+        )
+        self._feed_proto_frame(frame)
+        raw = self._export_flash_bytes()
+        self._save_flash_bytes(raw)
+        self._last_event = f"已烧录 8x8 图案至虚拟 Flash C{slot + 1}"
         return True
 
-    def flash_read(self) -> list[list[int]]:
-        if not self._flash_path.exists():
-            return [[0 for _ in range(COLS)] for _ in range(8)]
-        try:
-            data = json.loads(self._flash_path.read_text(encoding="utf-8"))
-            return self._normalize_8x8(data.get("grid_8x8", []))
-        except Exception:
-            return [[0 for _ in range(COLS)] for _ in range(8)]
+    def flash_read_all(self) -> dict[str, Any]:
+        raw = self._export_flash_bytes()
+        parsed = decode_flash_payload(raw)
+        for lv, rec in parsed.get("records", {}).items():
+            self._level_records.setdefault(lv, rec)
+        return parsed
 
-    def current_drop_speed_rps(self) -> float:
-        base = float(self._preset.drop_speed_rps)
-        if self._is_custom_level or self._level <= 1:
-            return base
-        return base + 0.25 * (self._level - 1)
+    def flash_read(self, slot: int = 0) -> list[list[int]]:
+        info = self.flash_read_all()
+        sl = info["slots"].get(max(0, min(2, int(slot))))
+        return sl.grid_8x8 if sl is not None else [[0] * COLS for _ in range(8)]
 
     # ------------------------------------------------------------------
-    # Internal Simulation Helpers
+    # Internal Helpers
     # ------------------------------------------------------------------
 
-    def _to_idle(self, reason: str) -> None:
-        self._status = GameStatus.IDLE
-        self._obstacles.clear()
-        self._bullets.clear()
-        self._powerups.clear()
-        self._active_powerup = ""
-        self._powerup_remain_s = 0.0
-        self._player_x = 3
-        self._player_y = ROWS - 1
-        self._elapsed_s = 0.0
-        self._bullets_fired = 0
-        self._win_timer_s = 0.0
-        self._last_event = reason
-
-    def _setup_level(
-        self,
-        level: int,
-        custom_grid: Optional[list[list[int]]] = None,
-    ) -> None:
-        self._obstacles.clear()
-        self._bullets.clear()
-        self._powerups.clear()
-        self._player_x = 3
-        self._player_y = ROWS - 1
-        self._elapsed_s = 0.0
-        self._bullets_fired = 0
-        self._drop_accum_s = 0.0
-        self._move_cd_s = 0.0
-        self._fire_cd_s = 0.0
-        self._bullet_accum_s = 0.0
-        self._powerup_accum_s = 0.0
-
-        if custom_grid is not None:
-            for y in range(8):
-                for x in range(COLS):
-                    hp = custom_grid[y][x]
-                    if hp in (1, 2):
-                        self._obstacles[(x, y)] = hp
-            return
-
-        self._spawn_obstacles_for_level(level)
-
-    def _spawn_obstacles_for_level(self, level: int) -> None:
-        obs_type = self._preset.obstacle_type
-        # Spawn 1x1 and/or 2x2 obstacles in upper half (rows 0..6)
-        if obs_type in ("1x1+2x2", "mixed_armor"):
-            num_2x2 = 1 + (1 if level >= 2 else 0)
-            for _ in range(num_2x2):
-                bx = self._rng.randint(0, COLS - 2)
-                by = self._rng.randint(0, 4)
-                hp = 2 if (obs_type == "mixed_armor" and self._rng.random() < 0.5) else 1
-                for dy in range(2):
-                    for dx in range(2):
-                        self._obstacles[(bx + dx, by + dy)] = hp
-
-        target_singles = 5 + level * 3
-        for _ in range(target_singles * 2):
-            if len(self._obstacles) >= target_singles + (4 if obs_type != "1x1" else 0):
-                break
-            x = self._rng.randint(0, COLS - 1)
-            y = self._rng.randint(0, 6)
-            if (x, y) not in self._obstacles:
-                hp = 2 if (obs_type == "mixed_armor" and self._rng.random() < 0.35) else 1
-                self._obstacles[(x, y)] = hp
-
-        if not self._obstacles:
-            self._obstacles[(3, 1)] = 1
-
-    def _apply_movement(self, mask: KeyMask) -> None:
-        if self._move_cd_s > 0.0:
-            return
-        dx = (-1 if KeyMask.LEFT in mask else 0) + (1 if KeyMask.RIGHT in mask else 0)
-        dy = (-1 if KeyMask.UP in mask else 0) + (1 if KeyMask.DOWN in mask else 0)
-        if dx == 0 and dy == 0:
-            return
-
-        nx = max(0, min(COLS - 1, self._player_x + dx))
-        ny = max(0, min(ROWS - 1, self._player_y + dy))
-        if (nx, ny) not in self._obstacles and (nx, ny) != (self._player_x, self._player_y):
-            self._player_x, self._player_y = nx, ny
-            self._move_cd_s = self.MOVE_COOLDOWN_S
-
-    def _fire_bullets(self) -> None:
-        cols = [self._player_x]
-        if self._active_powerup == "triple":
-            cols = [c for c in (self._player_x - 1, self._player_x, self._player_x + 1) if 0 <= c < COLS]
-
-        spawn_y = self._player_y - 1
-        if spawn_y >= 0:
-            for cx in cols:
-                self._bullets.append(_Bullet(x=cx, y=spawn_y))
-            self._bullets_fired += len(cols)
-        self._fire_cd_s = (
-            self.FIRE_COOLDOWN_RAPID_S
-            if self._active_powerup == "rapid"
-            else self.FIRE_COOLDOWN_NORMAL_S
-        )
-
-    def _advance_bullets(self) -> tuple[float, int, int]:
-        reward = 0.0
-        destroyed = 0
-        hit_armor = 0
-        surviving: list[_Bullet] = []
-
-        for b in self._bullets:
-            # Check collision at current cell first (for newly spawned bullets adjacent to obstacle)
-            hit_pos: Optional[tuple[int, int]] = None
-            if (b.x, b.y) in self._obstacles:
-                hit_pos = (b.x, b.y)
-            else:
-                ny = b.y - 1
-                if ny < 0:
-                    continue
-                b.y = ny
-                if (b.x, b.y) in self._obstacles:
-                    hit_pos = (b.x, b.y)
-
-            if hit_pos is not None:
-                hp = self._obstacles[hit_pos]
-                if hp > 1:
-                    self._obstacles[hit_pos] = hp - 1
-                    reward += 0.5
-                    hit_armor += 1
-                else:
-                    del self._obstacles[hit_pos]
-                    reward += 1.0
-                    destroyed += 1
-                    self._maybe_spawn_powerup(hit_pos[0], hit_pos[1])
-            else:
-                surviving.append(b)
-
-        self._bullets = surviving
-        return reward, destroyed, hit_armor
-
-    def _maybe_spawn_powerup(self, x: int, y: int) -> None:
-        if len(self._powerups) >= 2:
-            return
-        if self._rng.random() < 0.14:
-            kind = (
-                CellType.POWERUP_TRIPLE
-                if self._rng.random() < 0.5
-                else CellType.POWERUP_RAPID
-            )
-            self._powerups.append(_Powerup(x=x, y=y, kind=kind))
-
-    def _advance_powerups(self) -> None:
-        remaining: list[_Powerup] = []
-        for p in self._powerups:
-            p.y += 1
-            if p.y >= ROWS:
-                continue
-            if (p.x, p.y) == (self._player_x, self._player_y):
-                self._activate_powerup(p.kind)
-            else:
-                remaining.append(p)
-        self._powerups = remaining
-
-    def _collect_powerups_at_player(self) -> None:
-        remaining: list[_Powerup] = []
-        for p in self._powerups:
-            if (p.x, p.y) == (self._player_x, self._player_y):
-                self._activate_powerup(p.kind)
-            else:
-                remaining.append(p)
-        self._powerups = remaining
-
-    def _activate_powerup(self, kind: CellType) -> None:
-        if kind == CellType.POWERUP_TRIPLE:
-            self._active_powerup = "triple"
-            self._last_event = "拾取道具: 三列齐射 (6.0 s)"
+    def _feed_proto_frame(self, frame: bytes) -> None:
+        if self._lib is not None:
+            self._proto_clock_ms += 20
+            self._lib.sim_feed_proto(frame, len(frame), self._proto_clock_ms)
         else:
-            self._active_powerup = "rapid"
-            self._last_event = "拾取道具: 快速发射 (6.0 s)"
-        self._powerup_remain_s = self.POWERUP_DURATION_S
+            assert self._py is not None
+            pkts = self._codec_unpack_single(frame)
+            if pkts is not None:
+                ftype, payload = pkts
+                if ftype == 0x03:
+                    self._py.apply_level_cfg(payload)
+                elif ftype == 0x02:
+                    self._py.apply_cmd(payload[0], payload[1])
 
-    def _drop_obstacles_one_row(self) -> bool:
-        new_obs: dict[tuple[int, int], int] = {}
-        hit_bottom = False
-        for (x, y), hp in self._obstacles.items():
-            ny = y + 1
-            if ny >= ROWS - 1:
-                # Reached bottom row (y == 15) -> game over per task sheet
-                hit_bottom = True
-            new_obs[(x, min(ROWS - 1, ny))] = hp
-        self._obstacles = new_obs
-        return hit_bottom
+    def _codec_unpack_single(self, frame: bytes) -> Optional[tuple[int, bytes]]:
+        if len(frame) < 7 or frame[0] != 0xAA or frame[1] != 0x55:
+            return None
+        plen = frame[4]
+        return frame[2], frame[5 : 5 + plen]
 
-    def _on_level_cleared(self) -> tuple[bool, float, str]:
-        self._record_current_level(cleared=True)
-        if not self._is_custom_level and self._level < 3:
-            cleared_lvl = self._level
-            self._level += 1
-            self._setup_level(self._level)
-            self._last_event = f"第 {cleared_lvl} 关通关！进入第 {self._level} 关"
-            return False, 5.0, self._last_event
+    def _poll_c_result(self) -> Optional[dict[str, Any]]:
+        assert self._lib is not None
+        res_buf = ctypes.create_string_buffer(12)
+        if self._lib.sim_pop_result(res_buf):
+            return decode_result_payload(res_buf.raw)
+        return None
 
-        self._status = GameStatus.WIN
-        self._win_timer_s = 0.0
-        self._bullets.clear()
-        self._powerups.clear()
-        self._last_event = "恭喜通关！屏幕显示 WIN"
-        return True, 10.0, self._last_event
+    def _export_flash_bytes(self) -> bytes:
+        if self._lib is not None:
+            buf = ctypes.create_string_buffer(PROTO_FLASH_PAYLOAD_LEN)
+            self._lib.sim_get_flash_data(buf)
+            return buf.raw
+        assert self._py is not None
+        return self._py.export_flash()
 
-    def _record_current_level(self, cleared: bool) -> None:
-        self._level_records[self._level] = LevelStats(
-            level=self._level,
-            elapsed_s=round(self._elapsed_s, 2),
-            bullets_fired=self._bullets_fired,
-            cleared=cleared,
-        )
-
-    def _level_label(self) -> str:
-        return "自定义关" if self._is_custom_level else f"{self._level} 关"
-
-    def _render_grids(self) -> tuple[list[list[int]], list[list[int]]]:
-        layer = [[int(CellType.EMPTY) for _ in range(COLS)] for _ in range(ROWS)]
-        gray = [[0 for _ in range(COLS)] for _ in range(ROWS)]
-
-        if self._status == GameStatus.WIN:
-            for y, row_str in enumerate(_WIN_BITMAP):
-                for x, ch in enumerate(row_str):
-                    if ch == "X":
-                        layer[y][x] = int(CellType.PLAYER)
-                        gray[y][x] = 3
-            return layer, gray
-
-        for (x, y), hp in self._obstacles.items():
-            if 0 <= y < ROWS and 0 <= x < COLS:
-                if hp >= 2:
-                    layer[y][x] = int(CellType.OBSTACLE_2HP)
-                    gray[y][x] = 3
-                else:
-                    layer[y][x] = int(CellType.OBSTACLE_1HP)
-                    gray[y][x] = 2
-
-        for p in self._powerups:
-            if 0 <= p.y < ROWS and 0 <= p.x < COLS:
-                layer[p.y][p.x] = int(p.kind)
-                gray[p.y][p.x] = 3
-
-        for b in self._bullets:
-            if 0 <= b.y < ROWS and 0 <= b.x < COLS:
-                layer[b.y][b.x] = int(CellType.BULLET)
-                gray[b.y][b.x] = 1
-
-        if self._status != GameStatus.IDLE:
-            layer[self._player_y][self._player_x] = int(CellType.PLAYER)
-            gray[self._player_y][self._player_x] = 3
+    def _persist_flash_if_dirty(self) -> None:
+        if self._lib is not None:
+            buf = ctypes.create_string_buffer(PROTO_FLASH_PAYLOAD_LEN)
+            if self._lib.sim_poll_save_flash(buf):
+                self._save_flash_bytes(buf.raw)
         else:
-            # Show standby player indicator at bottom center
-            layer[ROWS - 1][3] = int(CellType.PLAYER)
-            gray[ROWS - 1][3] = 2
+            assert self._py is not None
+            raw = self._py.poll_save_flash()
+            if raw is not None:
+                self._save_flash_bytes(raw)
 
-        return layer, gray
-
-    @staticmethod
-    def _normalize_8x8(grid: list[list[int]]) -> list[list[int]]:
-        out = [[0 for _ in range(COLS)] for _ in range(8)]
-        for y in range(min(8, len(grid))):
-            row = grid[y]
-            for x in range(min(COLS, len(row))):
-                v = int(row[x])
-                out[y][x] = v if v in (0, 1, 2) else 1
-        return out
+    def _save_flash_bytes(self, raw: bytes) -> None:
+        self._flash_path.parent.mkdir(parents=True, exist_ok=True)
+        self._flash_path.write_bytes(raw)

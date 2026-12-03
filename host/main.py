@@ -36,9 +36,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from level_editor import LevelEditorPanel, PresetPanel, export_stats_csv
+from level_editor import LevelEditorPanel, PresetPanel, export_stats_csv, format_level_name
 from matrix_view import MatrixView
 from serial_link import (
+    LEVEL_ENDLESS,
     ControlCmd,
     GameState,
     GameStatus,
@@ -51,14 +52,14 @@ from serial_link import (
 
 
 class MainWindow(QMainWindow):
-    """Compact, RL-decoupled PySide6 host UI for Thunder-Fighter."""
+    """Compact, RL-decoupled PySide6 host UI backed by C99 firmware & 0xAA55 protocol."""
 
     _STATUS_TEXT = {
-        GameStatus.IDLE: "待机",
+        GameStatus.IDLE: "主界面",
         GameStatus.RUNNING: "运行中",
         GameStatus.PAUSED: "已暂停",
         GameStatus.WIN: "通关 (WIN)",
-        GameStatus.GAME_OVER: "失败 (GAME OVER)",
+        GameStatus.GAME_OVER: "失败 (X)",
     }
 
     _KEY_MAP = {
@@ -71,6 +72,7 @@ class MainWindow(QMainWindow):
         Qt.Key.Key_S: KeyMask.DOWN,
         Qt.Key.Key_Down: KeyMask.DOWN,
         Qt.Key.Key_Space: KeyMask.FIRE,
+        Qt.Key.Key_J: KeyMask.FIRE,
     }
 
     _VK_MAP = {
@@ -83,12 +85,13 @@ class MainWindow(QMainWindow):
         0x53: KeyMask.DOWN,   # 'S'
         0x28: KeyMask.DOWN,   # VK_DOWN
         0x20: KeyMask.FIRE,   # VK_SPACE
+        0x4A: KeyMask.FIRE,   # 'J'
     }
 
     def __init__(self, flash_path: Optional[str] = None) -> None:
         super().__init__()
         self.setWindowTitle("Thunder-Fighter 上位机 (胡耀辉)")
-        self.resize(1120, 680)
+        self.resize(1160, 700)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, False)
 
@@ -96,7 +99,7 @@ class MainWindow(QMainWindow):
         self._latest_state = GameState()
         self._keyboard_mask = KeyMask.NONE
         self._button_mask = KeyMask.NONE
-        self._last_stats_rows: Optional[list[tuple[str, str, str, str]]] = None
+        self._last_stats_rows: Optional[list[tuple[str, str, str, str, str]]] = None
 
         self._heartbeat_timer = QTimer(self)
         self._heartbeat_timer.setInterval(60)
@@ -107,6 +110,9 @@ class MainWindow(QMainWindow):
         self._connect_signals()
         self._refresh_ports()
         self._apply_theme()
+
+        backend_tag = "C99 固件引擎" if self.controller.sim.using_c_backend else "Python 兜底引擎"
+        self.link_status_label.setText(f"当前：本地模拟模式 ({backend_tag})")
 
         app = QApplication.instance()
         if app is not None:
@@ -142,8 +148,8 @@ class MainWindow(QMainWindow):
         serial_form.setSpacing(6)
 
         self.mode_combo = QComboBox(serial_box)
-        self.mode_combo.addItem("本地模拟 (无硬件/RL可用)", "sim")
-        self.mode_combo.addItem("真实串口 (STM32)", "serial")
+        self.mode_combo.addItem("本地模拟 (C99 固件 / RL)", "sim")
+        self.mode_combo.addItem("真实串口 (STM32 0xAA55)", "serial")
         serial_form.addRow("运行模式：", self.mode_combo)
 
         port_row = QHBoxLayout()
@@ -189,11 +195,13 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(serial_box)
 
-        # 2. Run control buttons
-        ctrl_box = QGroupBox("运行控制", panel)
-        ctrl_grid = QGridLayout(ctrl_box)
-        ctrl_grid.setSpacing(6)
+        # 2. Run control & Quick level select
+        ctrl_box = QGroupBox("运行与选关控制", panel)
+        ctrl_vbox = QVBoxLayout(ctrl_box)
+        ctrl_vbox.setSpacing(6)
 
+        ctrl_grid = QGridLayout()
+        ctrl_grid.setSpacing(6)
         self.start_btn = QPushButton("开始", ctrl_box)
         self.pause_btn = QPushButton("暂停/继续", ctrl_box)
         self.restart_btn = QPushButton("重新开始", ctrl_box)
@@ -205,6 +213,26 @@ class MainWindow(QMainWindow):
         ctrl_grid.addWidget(self.pause_btn, 0, 1)
         ctrl_grid.addWidget(self.restart_btn, 1, 0)
         ctrl_grid.addWidget(self.exit_btn, 1, 1)
+        ctrl_vbox.addLayout(ctrl_grid)
+
+        lvl_row = QHBoxLayout()
+        self.level_select_combo = QComboBox(ctrl_box)
+        for label, lv_id in (
+            ("第 1 关 (1.0 行/s)", 1),
+            ("第 2 关 (1.5 行/s)", 2),
+            ("第 3 关 (2.0 行/s)", 3),
+            ("无尽模式 (∞)", LEVEL_ENDLESS),
+            ("自定义 C1", 4),
+            ("自定义 C2", 5),
+            ("自定义 C3", 6),
+        ):
+            self.level_select_combo.addItem(label, lv_id)
+        self.load_level_btn = QPushButton("直达开局", ctrl_box)
+        self.load_level_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        lvl_row.addWidget(self.level_select_combo, 1)
+        lvl_row.addWidget(self.load_level_btn)
+        ctrl_vbox.addLayout(lvl_row)
+
         layout.addWidget(ctrl_box)
 
         # 3. Directional & Fire UI buttons + active bitmask readout
@@ -217,7 +245,7 @@ class MainWindow(QMainWindow):
         self.left_btn = QPushButton("左 (A)", pad_box)
         self.down_btn = QPushButton("下 (S)", pad_box)
         self.right_btn = QPushButton("右 (D)", pad_box)
-        self.fire_btn = QPushButton("发射 (Space)", pad_box)
+        self.fire_btn = QPushButton("发射 / 确认 (Space)", pad_box)
 
         self._btn_mask_map = {
             self.up_btn: KeyMask.UP,
@@ -243,7 +271,7 @@ class MainWindow(QMainWindow):
         self.mask_label.setStyleSheet("color: #CBD5E1; font-size: 11px;")
         pad_layout.addWidget(self.mask_label)
 
-        hint = QLabel("支持键盘 WASD / 方向键 + Space 同步操作", pad_box)
+        hint = QLabel("待机 A/D 选关 · 战斗 WASD + Space/J 同步操作", pad_box)
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         hint.setStyleSheet("color: #94A3B8; font-size: 11px;")
         pad_layout.addWidget(hint)
@@ -274,7 +302,7 @@ class MainWindow(QMainWindow):
         self.matrix_view = MatrixView(panel)
         layout.addWidget(self.matrix_view, 1)
 
-        self.game_banner_label = QLabel("状态: 待机 | 关卡: 第 1 关 | 道具: 无", panel)
+        self.game_banner_label = QLabel("状态: 主界面 | 选中: 第 1 关 | 道具: 无", panel)
         self.game_banner_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.game_banner_label.setStyleSheet(
             "background-color: #1E293B; border: 1px solid #334155; padding: 6px; border-radius: 4px;"
@@ -293,15 +321,19 @@ class MainWindow(QMainWindow):
         tele_grid = QGridLayout(tele_box)
         tele_grid.setSpacing(6)
 
-        self.speed_value_label = self._make_metric_card(tele_box, "下落速度", "0.80 行/s")
-        self.obs_value_label = self._make_metric_card(tele_box, "剩余障碍", "0 个")
-        self.time_value_label = self._make_metric_card(tele_box, "当前耗时", "0.00 s")
+        self.speed_value_label = self._make_metric_card(tele_box, "下落速度", "1.0 行/s")
+        self.obs_value_label = self._make_metric_card(tele_box, "剩余障碍", "15 个")
+        self.hits_value_label = self._make_metric_card(tele_box, "击破障碍", "0 个")
+        self.time_value_label = self._make_metric_card(tele_box, "本关耗时", "0.00 s")
         self.bullets_value_label = self._make_metric_card(tele_box, "发射子弹", "0 发")
+        self.level_value_label = self._make_metric_card(tele_box, "当前模式", "第 1 关")
 
         tele_grid.addWidget(self.speed_value_label[0], 0, 0)
         tele_grid.addWidget(self.obs_value_label[0], 0, 1)
+        tele_grid.addWidget(self.hits_value_label[0], 0, 2)
         tele_grid.addWidget(self.time_value_label[0], 1, 0)
         tele_grid.addWidget(self.bullets_value_label[0], 1, 1)
+        tele_grid.addWidget(self.level_value_label[0], 1, 2)
         layout.addWidget(tele_box)
 
         # 2. Per-level stats table + CSV export
@@ -309,8 +341,8 @@ class MainWindow(QMainWindow):
         stats_layout = QVBoxLayout(stats_box)
         stats_layout.setSpacing(6)
 
-        self.stats_table = QTableWidget(3, 4, stats_box)
-        self.stats_table.setHorizontalHeaderLabels(["关卡", "耗时 (s)", "发射子弹 (发)", "状态"])
+        self.stats_table = QTableWidget(3, 5, stats_box)
+        self.stats_table.setHorizontalHeaderLabels(["关卡", "耗时 (s)", "子弹 (发)", "击破 (个)", "状态"])
         self.stats_table.verticalHeader().setVisible(False)
         self.stats_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.stats_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
@@ -334,7 +366,7 @@ class MainWindow(QMainWindow):
         self.preset_panel = PresetPanel(self.tabs)
         self.level_editor = LevelEditorPanel(self.tabs)
         self.tabs.addTab(self.preset_panel, "预设下发")
-        self.tabs.addTab(self.level_editor, "8×8 关卡与 Flash")
+        self.tabs.addTab(self.level_editor, "8×8 关卡与 Flash (C1~C3)")
         layout.addWidget(self.tabs, 1)
 
         return panel
@@ -343,12 +375,12 @@ class MainWindow(QMainWindow):
         card = QWidget(parent)
         card.setStyleSheet("background-color: #1E293B; border: 1px solid #334155; border-radius: 4px;")
         vbox = QVBoxLayout(card)
-        vbox.setContentsMargins(8, 6, 8, 6)
+        vbox.setContentsMargins(8, 5, 8, 5)
         vbox.setSpacing(2)
         t_lbl = QLabel(title, card)
         t_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
         v_lbl = QLabel(initial, card)
-        v_lbl.setStyleSheet("color: #F8FAFC; font-size: 15px; font-weight: bold; border: none;")
+        v_lbl.setStyleSheet("color: #F8FAFC; font-size: 14px; font-weight: bold; border: none;")
         vbox.addWidget(t_lbl)
         vbox.addWidget(v_lbl)
         return card, v_lbl
@@ -366,6 +398,7 @@ class MainWindow(QMainWindow):
         self.pause_btn.clicked.connect(lambda: (self.controller.send_command(ControlCmd.PAUSE_RESUME), self.setFocus()))
         self.restart_btn.clicked.connect(lambda: (self.controller.send_command(ControlCmd.RESTART), self.setFocus()))
         self.exit_btn.clicked.connect(lambda: (self._on_exit_clicked(), self.setFocus()))
+        self.load_level_btn.clicked.connect(self._on_load_level_clicked)
 
         self.view_mode_combo.currentIndexChanged.connect(
             lambda: self.matrix_view.set_view_mode(str(self.view_mode_combo.currentData()))
@@ -378,25 +411,32 @@ class MainWindow(QMainWindow):
             self.bytesize_combo,
             self.stopbits_combo,
             self.parity_combo,
+            self.level_select_combo,
             self.view_mode_combo,
             self.preset_panel.preset_combo,
             self.preset_panel.obs_type_combo,
+            self.level_editor.slot_combo,
             self.level_editor.brush_combo,
         ):
             combo.activated.connect(lambda *_: self.setFocus())
 
         self.preset_panel.preset_applied.connect(
-            lambda preset: (self.controller.send_preset(preset), self.setFocus())
+            lambda preset, start_now: (self.controller.send_preset(preset, start_now=start_now), self.setFocus())
         )
         self.level_editor.custom_level_sent.connect(
-            lambda grid: (self.controller.send_custom_level(grid), self.setFocus())
+            lambda grid, slot, spd, start_now: (
+                self.controller.send_custom_level(grid, slot=slot, speed_rps=spd, start_now=start_now),
+                self.setFocus(),
+            )
         )
-        self.level_editor.flash_write_requested.connect(self.controller.flash_write)
-        self.level_editor.flash_read_requested.connect(self.controller.flash_read)
+        self.level_editor.flash_write_requested.connect(
+            lambda grid, slot, spd: (self.controller.flash_write(grid, slot=slot, speed_rps=spd), self.setFocus())
+        )
+        self.level_editor.flash_read_requested.connect(lambda: (self.controller.flash_read(), self.setFocus()))
         self.export_csv_btn.clicked.connect(self._on_export_csv)
 
         self.controller.state_updated.connect(self._on_state_updated)
-        self.controller.flash_loaded.connect(self.level_editor.set_grid)
+        self.controller.flash_loaded.connect(self.level_editor.set_flash_data)
         self.controller.connection_changed.connect(self._on_connection_changed)
         self.controller.log_message.connect(self._on_log_message)
 
@@ -449,6 +489,11 @@ class MainWindow(QMainWindow):
     def _on_exit_clicked(self) -> None:
         self.controller.send_command(ControlCmd.EXIT)
 
+    def _on_load_level_clicked(self) -> None:
+        lv_id = int(self.level_select_combo.currentData())
+        self.controller.load_level(lv_id)
+        self.setFocus()
+
     def _on_ui_btn_pressed(self, bit: KeyMask) -> None:
         self._button_mask |= bit
         self._sync_key_mask()
@@ -466,45 +511,65 @@ class MainWindow(QMainWindow):
         self._latest_state = state
         self.matrix_view.set_state(state)
 
-        status_str = self._STATUS_TEXT.get(state.status, state.status.value)
-        lvl_str = "自定义关" if state.level == 0 else f"第 {state.level} 关"
+        status_str = self._STATUS_TEXT.get(state.status, str(state.status.value))
+        lvl_str = format_level_name(state.level)
         if state.active_powerup == "triple":
             pwr_str = f"三列齐射 ({state.powerup_remain_s:.1f} s)"
         elif state.active_powerup == "rapid":
             pwr_str = f"快速发射 ({state.powerup_remain_s:.1f} s)"
         else:
             pwr_str = "无"
-        self.game_banner_label.setText(f"状态: {status_str} | 关卡: {lvl_str} | 道具: {pwr_str}")
 
-        self.speed_value_label[1].setText(f"{state.drop_speed_rps:.2f} 行/s")
-        self.obs_value_label[1].setText(f"{state.remaining_obstacles} 个")
+        if state.slot_empty:
+            self.game_banner_label.setText(f"提示：{lvl_str} 尚未设置，请先烧录 C1~C3！")
+        else:
+            self.game_banner_label.setText(f"状态: {status_str} | 关卡: {lvl_str} | 道具: {pwr_str}")
+
+        if state.status == GameStatus.IDLE and state.level == LEVEL_ENDLESS:
+            self.speed_value_label[1].setText(f"{state.drop_speed_rps:.1f}+ 行/s")
+            self.obs_value_label[1].setText("无限")
+        elif state.status == GameStatus.IDLE and state.drop_speed_rps <= 0.0:
+            self.speed_value_label[1].setText("未设置")
+            self.obs_value_label[1].setText("未设置")
+        else:
+            self.speed_value_label[1].setText(f"{state.drop_speed_rps:.1f} 行/s")
+            self.obs_value_label[1].setText("无限" if state.level == LEVEL_ENDLESS else f"{state.remaining_obstacles} 个")
+
+        self.hits_value_label[1].setText(f"{state.hits} 个")
         self.time_value_label[1].setText(f"{state.elapsed_s:.2f} s")
         self.bullets_value_label[1].setText(f"{state.bullets_fired} 发")
+        self.level_value_label[1].setText(lvl_str)
 
         self._update_stats_table(state)
 
     def _update_stats_table(self, state: GameState) -> None:
         levels = [1, 2, 3]
-        if 0 in state.level_records or state.level == 0:
-            levels.append(0)
+        for extra_lv in sorted(state.level_records.keys()):
+            if extra_lv not in levels:
+                levels.append(extra_lv)
+        if state.level not in levels and state.status in (GameStatus.RUNNING, GameStatus.PAUSED):
+            levels.append(state.level)
 
-        rows_data: list[tuple[str, str, str, str]] = []
+        rows_data: list[tuple[str, str, str, str, str]] = []
         for lvl in levels:
-            lvl_name = "自定义关" if lvl == 0 else f"第 {lvl} 关"
-            if lvl in state.level_records:
+            lvl_name = format_level_name(lvl)
+            if state.level == lvl and state.status in (GameStatus.RUNNING, GameStatus.PAUSED):
+                elapsed_txt = f"{state.elapsed_s:.2f}"
+                bullet_txt = str(state.bullets_fired)
+                hits_txt = str(state.hits)
+                st_txt = "进行中" if state.status == GameStatus.RUNNING else "已暂停"
+            elif lvl in state.level_records:
                 rec = state.level_records[lvl]
                 elapsed_txt = f"{rec.elapsed_s:.2f}"
                 bullet_txt = str(rec.bullets_fired)
-                st_txt = "已通关" if rec.cleared else "未通关"
-            elif state.level == lvl and state.status in (GameStatus.RUNNING, GameStatus.PAUSED):
-                elapsed_txt = f"{state.elapsed_s:.2f}"
-                bullet_txt = str(state.bullets_fired)
-                st_txt = "进行中"
+                hits_txt = str(rec.hits)
+                st_txt = ("已通关★" if rec.is_new_record else "已通关") if rec.cleared else "未通关"
             else:
                 elapsed_txt = "-"
                 bullet_txt = "-"
+                hits_txt = "-"
                 st_txt = "未开始"
-            rows_data.append((lvl_name, elapsed_txt, bullet_txt, st_txt))
+            rows_data.append((lvl_name, elapsed_txt, bullet_txt, hits_txt, st_txt))
 
         if rows_data == self._last_stats_rows:
             return
@@ -520,11 +585,12 @@ class MainWindow(QMainWindow):
     def _build_export_records(self) -> dict[int, LevelStats]:
         records = dict(self._latest_state.level_records)
         st = self._latest_state
-        if st.level not in records and (st.elapsed_s > 0.0 or st.bullets_fired > 0):
+        if st.level not in records and (st.elapsed_s > 0.0 or st.bullets_fired > 0 or st.hits > 0):
             records[st.level] = LevelStats(
                 level=st.level,
                 elapsed_s=st.elapsed_s,
                 bullets_fired=st.bullets_fired,
+                hits=st.hits,
                 cleared=False,
             )
         return records
@@ -550,7 +616,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "导出成功", f"统计数据已保存至：\n{out_path}")
 
     # ------------------------------------------------------------------
-    # Global Keyboard Handling (WASD / Arrow Keys + Space)
+    # Global Keyboard Handling (WASD / Arrow Keys + Space / J / Enter)
     # ------------------------------------------------------------------
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
@@ -569,7 +635,13 @@ class MainWindow(QMainWindow):
             ):
                 return False
 
-            bit = self._KEY_MAP.get(Qt.Key(event.key()))
+            key = Qt.Key(event.key())
+            if etype == QEvent.Type.KeyPress and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if not event.isAutoRepeat():
+                    self.controller.send_command(ControlCmd.START)
+                return True
+
+            bit = self._KEY_MAP.get(key)
             if bit is None:
                 bit = self._VK_MAP.get(int(event.nativeVirtualKey()))
             if bit is not None:
@@ -627,7 +699,7 @@ class MainWindow(QMainWindow):
                 color: #64748B;
                 background-color: #0F172A;
             }
-            QComboBox, QDoubleSpinBox, QTableWidget {
+            QComboBox, QDoubleSpinBox, QSpinBox, QTableWidget {
                 background-color: #1E293B;
                 border: 1px solid #475569;
                 border-radius: 4px;
