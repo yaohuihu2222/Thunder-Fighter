@@ -1,6 +1,62 @@
-# Local Keil files and build output
+# Keil MDK / ARM build outputs
+mcu/MDK-ARM/*/
+!mcu/MDK-ARM/RTE/
 *.uvguix.*
 *.uvoptx
-/mcu/MDK-ARM/ThunderFighter/
-/mcu/MDK-ARM/Listings/
-/mcu/MDK-ARM/Objects/
+*.scvd
+*.build_log.htm
+*.crf
+*.d
+*.o
+*.axf
+*.hex
+*.bin
+*.htm
+*.lnp
+*.map
+*.lst
+*.dep
+*.iex
+*.tra
+*.__i
+JLinkLog.txt
+DebugConfig/
+Listings/
+Objects/
+
+# C / local test build outputs
+*.exe
+*.out
+*.obj
+build/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+dist/
+*.egg-info/
+
+# Local AI agent & personal settings
+.agents/
+.agent/
+.claude/
+.cursor/
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+
+# Docs (only track division.md)
+docs/*
+!docs/division.md
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.tmp
+.tmp-*
