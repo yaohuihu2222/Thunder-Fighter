@@ -95,12 +95,15 @@ def _load_c_sim_library() -> Optional[ctypes.CDLL]:
     sources = [
         _APP_DIR / "game.c",
         _APP_DIR / "protocol.c",
+        _APP_DIR / "rl_policy.c",
         _C_SIM_DIR / "sim_bridge.c",
     ]
     headers = [
         _APP_DIR / "types.h",
         _APP_DIR / "game.h",
         _APP_DIR / "protocol.h",
+        _APP_DIR / "rl_policy.h",
+        _APP_DIR / "rl_weights.h",
     ]
     if not all(p.exists() for p in sources + headers):
         return None
@@ -118,6 +121,7 @@ def _load_c_sim_library() -> Optional[ctypes.CDLL]:
                     gcc_exe,
                     "-shared",
                     "-O2",
+                    *([] if sys.platform == "win32" else ["-fPIC"]),
                     "-std=c99",
                     "-Wall",
                     "-Wextra",
@@ -145,6 +149,8 @@ def _load_c_sim_library() -> Optional[ctypes.CDLL]:
         lib.sim_get_state_payload.argtypes = [ctypes.c_char_p]
         lib.sim_pop_result.argtypes = [ctypes.c_char_p]
         lib.sim_pop_result.restype = ctypes.c_int
+        lib.sim_extract_rl_features.argtypes = [ctypes.POINTER(ctypes.c_int8)]
+        lib.sim_rl_forward_logits.argtypes = [ctypes.POINTER(ctypes.c_int8), ctypes.POINTER(ctypes.c_int32)]
         _C_LIB_CACHE = lib
         return lib
     except Exception:
@@ -202,6 +208,7 @@ class _PythonFallbackBackend:
         self._flash_dirty = False
         self._pending_result: Optional[bytes] = None
         self._empty_notice_ms = 0
+        self._rl_mode = False
 
     def load_flash(self, raw96: bytes) -> None:
         if len(raw96) != PROTO_FLASH_PAYLOAD_LEN:
@@ -269,6 +276,13 @@ class _PythonFallbackBackend:
             self._bullets.clear()
         elif cmd == ControlCmd.LOAD_LEVEL:
             self._start_level(arg)
+        elif cmd == ControlCmd.SET_RL_MODE:
+            if arg == 0:
+                self._rl_mode = False
+            elif arg == 1:
+                self._rl_mode = True
+            else:
+                self._rl_mode = not self._rl_mode
 
     def apply_level_cfg(self, payload: bytes) -> None:
         slot_action, valid, obs_type, spd_x10, total_obs = payload[:5]
@@ -352,6 +366,8 @@ class _PythonFallbackBackend:
         if self._status != GameStatus.RUNNING:
             return
 
+        if self._rl_mode:
+            pc_mask = 0
         self._elapsed_ms += dt_ms
         self._move_cd_ms = max(0, self._move_cd_ms - dt_ms)
         self._fire_cd_ms = max(0, self._fire_cd_ms - dt_ms)
@@ -414,7 +430,7 @@ class _PythonFallbackBackend:
     def build_state_payload(self) -> bytes:
         buf = bytearray(96)
         disp_lv = self._selected_level if self._status == GameStatus.IDLE else self._level
-        flags = (0x01 if self._flash_dirty else 0) | (0x02 if self._empty_notice_ms > 0 else 0)
+        flags = (0x01 if self._flash_dirty else 0) | (0x02 if self._empty_notice_ms > 0 else 0) | (0x04 if self._rl_mode else 0)
         struct.pack_into(
             "<BBBBBH I H H B",
             buf,
@@ -611,8 +627,13 @@ class LocalSimulator:
             player_xy=(int(px), int(py)),
             flags=parsed["flags"],
             slot_empty=parsed["slot_empty"],
+            rl_mode=parsed.get("rl_mode", False),
             last_event=self._last_event,
         )
+
+    def set_rl_mode(self, enabled: bool) -> GameState:
+        """Enable or disable on-device / C99 RL autonomous control."""
+        return self.handle_command(ControlCmd.SET_RL_MODE, arg=1 if enabled else 0)
 
     # ------------------------------------------------------------------
     # Command, Preset, Custom Level & Flash Persistence
@@ -650,6 +671,8 @@ class LocalSimulator:
                 if state.slot_empty
                 else f"已切换至关卡 {arg}"
             )
+        elif cmd == ControlCmd.SET_RL_MODE:
+            self._last_event = "已切换为强化学习 (RL) 自动模式" if state.rl_mode else "已切换为正常手动模式"
         state.last_event = self._last_event
         return state
 

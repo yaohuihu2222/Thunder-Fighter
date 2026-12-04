@@ -22,7 +22,7 @@ static const uint16_t key_bits[KEYPAD_KEY_COUNT] = {
     KEY_BIT_PRESET1, KEY_BIT_UP,   KEY_BIT_PRESET2, KEY_BIT_START,
     KEY_BIT_LEFT,    KEY_BIT_FIRE, KEY_BIT_RIGHT,   KEY_BIT_PAUSE,
     KEY_BIT_PRESET3, KEY_BIT_DOWN, KEY_BIT_CUSTOM,  KEY_BIT_RESTART,
-    0u,             0u,           0u,              KEY_BIT_EXIT
+    KEY_BIT_RL_TOGGLE, 0u,         0u,              KEY_BIT_EXIT
 };
 
 static uint8_t active_row;

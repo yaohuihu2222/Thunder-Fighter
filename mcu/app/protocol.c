@@ -142,7 +142,7 @@ static void dispatch_frame(ProtoParser_t *p, uint32_t now_ms, GameContext_t *gam
         if (game != NULL) {
             uint8_t cmd = p->payload[0];
             uint8_t arg = p->payload[1];
-            if (cmd < GAME_CMD_START || cmd > GAME_CMD_SYNC_STATE) {
+            if (cmd < GAME_CMD_START || cmd > GAME_CMD_SET_RL_MODE) {
                 send_ack(p, p->frame_type, p->frame_seq, PROTO_ACK_BAD_PARAM, tx_cb, user_data);
                 break;
             }

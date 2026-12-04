@@ -233,6 +233,11 @@ class MainWindow(QMainWindow):
         lvl_row.addWidget(self.load_level_btn)
         ctrl_vbox.addLayout(lvl_row)
 
+        self.rl_mode_btn = QPushButton("操作模式：正常手动 (按 R 切换 RL)", ctrl_box)
+        self.rl_mode_btn.setCheckable(True)
+        self.rl_mode_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        ctrl_vbox.addWidget(self.rl_mode_btn)
+
         layout.addWidget(ctrl_box)
 
         # 3. Directional & Fire UI buttons + active bitmask readout
@@ -399,6 +404,7 @@ class MainWindow(QMainWindow):
         self.restart_btn.clicked.connect(lambda: (self.controller.send_command(ControlCmd.RESTART), self.setFocus()))
         self.exit_btn.clicked.connect(lambda: (self._on_exit_clicked(), self.setFocus()))
         self.load_level_btn.clicked.connect(self._on_load_level_clicked)
+        self.rl_mode_btn.clicked.connect(self._on_rl_mode_toggled)
 
         self.view_mode_combo.currentIndexChanged.connect(
             lambda: self.matrix_view.set_view_mode(str(self.view_mode_combo.currentData()))
@@ -494,6 +500,10 @@ class MainWindow(QMainWindow):
         self.controller.load_level(lv_id)
         self.setFocus()
 
+    def _on_rl_mode_toggled(self, checked: bool) -> None:
+        self.controller.set_rl_mode(checked)
+        self.setFocus()
+
     def _on_ui_btn_pressed(self, bit: KeyMask) -> None:
         self._button_mask |= bit
         self._sync_key_mask()
@@ -504,7 +514,8 @@ class MainWindow(QMainWindow):
 
     def _sync_key_mask(self) -> None:
         combined = self._keyboard_mask | self._button_mask
-        self.mask_label.setText(f"按键掩码: 0x{int(combined):02X} ({combined.describe()})")
+        if not (self._latest_state.rl_mode and self._latest_state.status == GameStatus.RUNNING):
+            self.mask_label.setText(f"按键掩码: 0x{int(combined):02X} ({combined.describe()})")
         self.controller.set_key_mask(combined)
 
     def _on_state_updated(self, state: GameState) -> None:
@@ -520,10 +531,13 @@ class MainWindow(QMainWindow):
         else:
             pwr_str = "无"
 
+        self._sync_rl_mode_ui(state)
+
         if state.slot_empty:
             self.game_banner_label.setText(f"提示：{lvl_str} 尚未设置，请先烧录 C1~C3！")
         else:
-            self.game_banner_label.setText(f"状态: {status_str} | 关卡: {lvl_str} | 道具: {pwr_str}")
+            op_tag = "[RL 自动]" if state.rl_mode else "[手动]"
+            self.game_banner_label.setText(f"{op_tag} 状态: {status_str} | 关卡: {lvl_str} | 道具: {pwr_str}")
 
         if state.status == GameStatus.IDLE and state.level == LEVEL_ENDLESS:
             self.speed_value_label[1].setText(f"{state.drop_speed_rps:.1f}+ 行/s")
@@ -541,6 +555,23 @@ class MainWindow(QMainWindow):
         self.level_value_label[1].setText(lvl_str)
 
         self._update_stats_table(state)
+
+    def _sync_rl_mode_ui(self, state: GameState) -> None:
+        was_blocked = self.rl_mode_btn.blockSignals(True)
+        self.rl_mode_btn.setChecked(state.rl_mode)
+        self.rl_mode_btn.blockSignals(was_blocked)
+        if state.rl_mode:
+            self.rl_mode_btn.setText("操作模式：强化学习 RL 自动作战 (R 切回手动)")
+            self.rl_mode_btn.setStyleSheet(
+                "background-color: #15803D; border: 1px solid #22C55E; color: #FFFFFF; font-weight: bold;"
+            )
+            if state.status == GameStatus.RUNNING:
+                self.mask_label.setText("RL 自动接管中（方向/射击屏蔽，控制键可用）")
+        else:
+            self.rl_mode_btn.setText("操作模式：正常手动 (按 R 切换 RL)")
+            self.rl_mode_btn.setStyleSheet("")
+            combined = self._keyboard_mask | self._button_mask
+            self.mask_label.setText(f"按键掩码: 0x{int(combined):02X} ({combined.describe()})")
 
     def _update_stats_table(self, state: GameState) -> None:
         levels = [1, 2, 3]
@@ -639,6 +670,11 @@ class MainWindow(QMainWindow):
             if etype == QEvent.Type.KeyPress and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                 if not event.isAutoRepeat():
                     self.controller.send_command(ControlCmd.START)
+                return True
+
+            if etype == QEvent.Type.KeyPress and (key == Qt.Key.Key_R or int(event.nativeVirtualKey()) == 0x52):
+                if not event.isAutoRepeat():
+                    self.controller.toggle_rl_mode()
                 return True
 
             bit = self._KEY_MAP.get(key)

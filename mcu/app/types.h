@@ -14,6 +14,7 @@
 
 #define STATE_FLAG_FLASH_DIRTY   (1u << 0)
 #define STATE_FLAG_SLOT_EMPTY    (1u << 1)
+#define STATE_FLAG_RL_MODE       (1u << 2)
 
 /* Key bitmask shared by physical 4x4 keypad (bits 0..12) and PC host (bits 0..4) */
 #define KEY_BIT_UP               (1u << 0)
@@ -29,6 +30,7 @@
 #define KEY_BIT_PRESET2          (1u << 10)
 #define KEY_BIT_PRESET3          (1u << 11)
 #define KEY_BIT_CUSTOM           (1u << 12)
+#define KEY_BIT_RL_TOGGLE        (1u << 13)
 
 /* Protocol framing constants */
 #define PROTO_SOF0               0xAAu
@@ -71,7 +73,8 @@ typedef enum {
     GAME_CMD_RESTART      = 3u,
     GAME_CMD_EXIT         = 4u,
     GAME_CMD_LOAD_LEVEL   = 5u,
-    GAME_CMD_SYNC_STATE   = 6u
+    GAME_CMD_SYNC_STATE   = 6u,
+    GAME_CMD_SET_RL_MODE  = 7u
 } GameCmd_t;
 
 typedef enum {

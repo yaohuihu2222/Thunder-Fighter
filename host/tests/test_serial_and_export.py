@@ -210,5 +210,23 @@ def test_keyboard_controls_and_quick_tap(tmp_path: Path) -> None:
     QApplication.sendEvent(win, release_space)
     assert win.controller.current_state().bullets_fired >= 1
 
+    # Toggle RL mode via UI button & R shortcut
+    assert win.rl_mode_btn.isChecked() is False
+    win.rl_mode_btn.click()
+    assert win.controller.current_state().rl_mode is True
+    assert win.rl_mode_btn.isChecked() is True
+
+    press_r = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_R, Qt.KeyboardModifier.NoModifier)
+    release_r = QKeyEvent(QEvent.Type.KeyRelease, Qt.Key.Key_R, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(win, press_r)
+    QApplication.sendEvent(win, release_r)
+    assert win.controller.current_state().rl_mode is False
+    assert win.rl_mode_btn.isChecked() is False
+
+    # Verify ControlCmd.SET_RL_MODE codec frame
+    codec = ThunderProtocolCodec()
+    rl_frame = codec.encode_command(ControlCmd.SET_RL_MODE, arg=1)
+    assert rl_frame[2] == 0x02 and rl_frame[5] == 7 and rl_frame[6] == 1
+
     win.close()
     app.processEvents()

@@ -1,5 +1,6 @@
 #include "game.h"
 #include "protocol.h"
+#include "rl_policy.h"
 
 #include <string.h>
 
@@ -266,6 +267,8 @@ static void clear_field(GameContext_t *ctx) {
     ctx->fire_cd_ms = 0u;
     ctx->spawn_cooldown_drops = 0u;
     ctx->win_scroll_row = 0u;
+    ctx->rl_action_mask = 0u;
+    ctx->rl_decision_acc_ms = RL_DECISION_MS;
 }
 
 static void draw_glyph_6rows(GameContext_t *ctx, const uint8_t glyph[6], uint8_t y0, uint8_t gray) {
@@ -322,7 +325,7 @@ static void render_idle_menu(GameContext_t *ctx) {
         ctx->layer_fb[11][7] = LAYER_TEXT;
     }
 
-    /* Bottom row (y=15): 7 menu dots (cols 0..6); selected=HIGH, available=LOW, unset=OFF */
+    /* Bottom row (y=15): 7 menu dots (cols 0..6); col 7 indicates RL mode */
     uint8_t sel_idx = menu_index_of(ctx->selected_level);
     for (uint8_t i = 0u; i < MENU_ITEM_COUNT; ++i) {
         if (i == sel_idx) {
@@ -332,6 +335,10 @@ static void render_idle_menu(GameContext_t *ctx) {
             ctx->gray_fb[15][i] = GRAY_LOW;
             ctx->layer_fb[15][i] = LAYER_TEXT;
         }
+    }
+    if (ctx->rl_mode) {
+        ctx->gray_fb[15][7] = GRAY_HIGH;
+        ctx->layer_fb[15][7] = LAYER_TEXT;
     }
 }
 
@@ -768,6 +775,9 @@ void Game_Init(GameContext_t *ctx, uint32_t rand_seed) {
     ctx->px = PLAYER_START_X;
     ctx->py = PLAYER_START_Y;
     init_default_flash_data(&ctx->flash_data);
+    ctx->rl_mode = false;
+    ctx->rl_action_mask = 0u;
+    ctx->rl_decision_acc_ms = RL_DECISION_MS;
     render_frame(ctx);
 }
 
@@ -897,6 +907,18 @@ void Game_ApplyCommand(GameContext_t *ctx, uint8_t cmd, uint8_t arg) {
         load_and_start_level(ctx, arg, NULL);
         break;
 
+    case GAME_CMD_SET_RL_MODE:
+        if (arg == 0u) {
+            ctx->rl_mode = false;
+        } else if (arg == 1u) {
+            ctx->rl_mode = true;
+        } else {
+            ctx->rl_mode = !ctx->rl_mode;
+        }
+        ctx->rl_action_mask = 0u;
+        ctx->rl_decision_acc_ms = RL_DECISION_MS;
+        break;
+
     case GAME_CMD_SYNC_STATE:
     default:
         break;
@@ -969,6 +991,8 @@ static void handle_hw_control_edges(GameContext_t *ctx, uint16_t hw_keys) {
         Game_ApplyCommand(ctx, GAME_CMD_LOAD_LEVEL, 3u);
     } else if ((rising & KEY_BIT_CUSTOM) != 0u) {
         Game_ApplyCommand(ctx, GAME_CMD_LOAD_LEVEL, 4u);
+    } else if ((rising & KEY_BIT_RL_TOGGLE) != 0u) {
+        Game_ApplyCommand(ctx, GAME_CMD_SET_RL_MODE, 2u);
     }
 }
 
@@ -1036,6 +1060,15 @@ void Game_Tick(GameContext_t *ctx, uint32_t dt_ms, uint16_t hw_key_mask, uint8_t
     }
 
     ctx->elapsed_ms += dt_ms;
+
+    if (ctx->rl_mode) {
+        ctx->rl_decision_acc_ms = (uint16_t)(ctx->rl_decision_acc_ms + dt_ms);
+        if (ctx->rl_decision_acc_ms >= RL_DECISION_MS) {
+            ctx->rl_decision_acc_ms = 0u;
+            ctx->rl_action_mask = RL_SelectAction(ctx);
+        }
+        combined_act = (uint8_t)(ctx->rl_action_mask & 0x1Fu);
+    }
 
     /* Buff duration countdown */
     if (ctx->buff_type != BUFF_NONE) {
@@ -1210,6 +1243,9 @@ void Game_BuildStatePayload(const GameContext_t *ctx, uint8_t out_buf[PROTO_STAT
     }
     if (ctx->empty_notice_ms > 0u) {
         flags |= STATE_FLAG_SLOT_EMPTY;
+    }
+    if (ctx->rl_mode) {
+        flags |= STATE_FLAG_RL_MODE;
     }
 
     out_buf[0] = (uint8_t)ctx->state;

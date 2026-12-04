@@ -40,6 +40,7 @@ dist/
 *.egg-info/
 
 # Local AI agent & personal settings
+host/rl/artifacts/
 .agents/
 .agent/
 .claude/

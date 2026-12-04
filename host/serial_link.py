@@ -73,6 +73,7 @@ class ControlCmd(IntEnum):
     EXIT = 4
     LOAD_LEVEL = 5
     SYNC_STATE = 6
+    SET_RL_MODE = 7
 
 
 class CellType(IntEnum):
@@ -231,6 +232,7 @@ class GameState:
     player_xy: tuple[int, int] = (3, 15)
     flags: int = 0
     slot_empty: bool = False
+    rl_mode: bool = False
     last_event: str = ""
 
 
@@ -348,6 +350,16 @@ def decode_state_payload(
     except ValueError:
         status = GameStatus.IDLE
 
+    player_xy = (3, ROWS - 1)
+    for y in range(ROWS - 1):
+        for x in range(COLS):
+            if layer_grid[y][x] == int(CellType.PLAYER) and layer_grid[y + 1][x] == int(CellType.PLAYER):
+                player_xy = (x, y + 1)
+                break
+        else:
+            continue
+        break
+
     buff_map = {0: "", 1: "triple", 2: "rapid"}
     return {
         "type": "state",
@@ -363,6 +375,8 @@ def decode_state_payload(
         "flags": int(flags),
         "slot_empty": bool(flags & 0x02),
         "flash_dirty": bool(flags & 0x01),
+        "rl_mode": bool(flags & 0x04),
+        "player_xy": player_xy,
         "layer_grid": layer_grid,
         "gray_grid": gray_grid,
     }
@@ -972,6 +986,12 @@ if Signal is not None:
         def load_level(self, level_id: int) -> None:
             self.send_command(ControlCmd.LOAD_LEVEL, arg=level_id)
 
+        def set_rl_mode(self, enabled: bool) -> None:
+            self.send_command(ControlCmd.SET_RL_MODE, arg=1 if enabled else 0)
+
+        def toggle_rl_mode(self) -> None:
+            self.send_command(ControlCmd.SET_RL_MODE, arg=2)
+
         def send_preset(self, preset: PresetConfig, start_now: bool = False) -> None:
             if self._mode == "sim":
                 self._sim.apply_preset(preset, start_now=start_now)
@@ -1058,8 +1078,10 @@ if Signal is not None:
                     level_records=prev_records,
                     active_powerup=pkt["active_powerup"],
                     powerup_remain_s=pkt["powerup_remain_s"],
+                    player_xy=pkt.get("player_xy", (3, ROWS - 1)),
                     flags=pkt["flags"],
                     slot_empty=pkt["slot_empty"],
+                    rl_mode=pkt.get("rl_mode", False),
                 )
                 self._last_serial_state = st
                 self.state_updated.emit(st)

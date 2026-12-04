@@ -1,5 +1,6 @@
 #include "../app/game.h"
 #include "../app/protocol.h"
+#include "../app/rl_policy.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -292,6 +293,65 @@ static void test_scrolling_win_and_flash(void) {
     assert(rebooted.flash_data.levels[0].pattern_rows[7] == 0x3Cu);
 }
 
+static void test_rl_mode_switching_and_policy(void) {
+    GameContext_t game;
+    ProtoParser_t proto;
+    MockTx_t tx = {0};
+
+    Game_Init(&game, 123u);
+    Proto_Init(&proto);
+    assert(game.rl_mode == false);
+
+    /* Switch RL mode via 0xAA55 PROTO_TYPE_CMD (GAME_CMD_SET_RL_MODE) */
+    uint8_t cmd_on[2] = { GAME_CMD_SET_RL_MODE, 1u };
+    uint8_t frame[32];
+    uint16_t flen = Proto_PackFrame(PROTO_TYPE_CMD, 5u, cmd_on, 2u, frame, sizeof(frame));
+    Proto_FeedBytes(&proto, frame, flen, 100u, &game, mock_tx_cb, &tx);
+    assert(tx.tx_count == 1u);
+    assert(tx.last_frame[2] == PROTO_TYPE_ACK);
+    assert(tx.last_frame[5 + 2] == PROTO_ACK_OK);
+    assert(game.rl_mode == true);
+
+    /* Idle menu bottom-right indicator pixel (7, 15) and STATE_FLAG_RL_MODE */
+    uint8_t state_buf[PROTO_STATE_PAYLOAD_LEN];
+    Game_BuildStatePayload(&game, state_buf);
+    assert((state_buf[15] & STATE_FLAG_RL_MODE) != 0u);
+    assert(game.gray_fb[15][7] > 0u);
+
+    /* Start Level 1: manual directional/fire inputs are ignored while RL is active */
+    Game_ApplyCommand(&game, GAME_CMD_START, 0u);
+    assert(game.state == GAME_STATE_RUNNING);
+    uint8_t init_px = game.px;
+    game.rl_decision_acc_ms = 0u;
+    game.rl_action_mask = 0u;
+    Game_Tick(&game, 20u, 0u, (uint8_t)(KEY_BIT_LEFT | KEY_BIT_FIRE));
+    assert(game.px == init_px);
+    assert(game.bullets_fired == 0u);
+
+    /* Control keys (PAUSE, RL_TOGGLE) still work in RL mode */
+    Game_Tick(&game, 20u, KEY_BIT_PAUSE, 0u);
+    assert(game.state == GAME_STATE_PAUSED);
+    Game_Tick(&game, 20u, 0u, 0u);
+    Game_Tick(&game, 20u, KEY_BIT_PAUSE, 0u);
+    assert(game.state == GAME_STATE_RUNNING);
+
+    /* Physical * key (KEY_BIT_RL_TOGGLE) toggles RL off -> manual input immediately works */
+    Game_Tick(&game, 20u, KEY_BIT_RL_TOGGLE, 0u);
+    assert(game.rl_mode == false);
+    Game_Tick(&game, 20u, 0u, (uint8_t)(KEY_BIT_LEFT | KEY_BIT_FIRE));
+    assert(game.px == (uint8_t)(init_px - 1u));
+    assert(game.bullets_fired >= 1u);
+
+    /* Feature extraction bounds & action mask validity */
+    int8_t feat[RL_OBS_DIM];
+    RL_ExtractFeatures(&game, feat);
+    for (uint8_t i = 0u; i < RL_OBS_DIM; ++i) {
+        assert(feat[i] >= -127 && feat[i] <= 127);
+    }
+    uint8_t mask = RL_SelectAction(&game);
+    assert((mask & (uint8_t)(~0x1Fu)) == 0u);
+}
+
 int main(void) {
     test_crc_vectors();
     test_protocol_key_timeout_and_bad_crc();
@@ -300,6 +360,7 @@ int main(void) {
     test_edge_shooting_and_top_powerup();
     test_endless_mode_speed_ramp();
     test_scrolling_win_and_flash();
+    test_rl_mode_switching_and_policy();
     printf("ALL APP TESTS PASSED!\n");
     return 0;
 }

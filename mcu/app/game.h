@@ -75,6 +75,10 @@ typedef struct {
 
     bool          has_pending_result;
     LevelResult_t pending_result;
+
+    bool          rl_mode;
+    uint8_t       rl_action_mask;
+    uint16_t      rl_decision_acc_ms;
 } GameContext_t;
 
 void Game_Init(GameContext_t *ctx, uint32_t rand_seed);

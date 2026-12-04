@@ -135,3 +135,36 @@ def test_python_fallback_backend_works(tmp_path: Path) -> None:
     assert st.status == GameStatus.RUNNING
     st2, _, _, _ = sim.step(int(KeyMask.FIRE | KeyMask.LEFT), dt_s=0.05)
     assert st2.bullets_fired >= 1
+    st_rl = sim.set_rl_mode(True)
+    assert st_rl.rl_mode is True
+    st_man = sim.set_rl_mode(False)
+    assert st_man.rl_mode is False
+
+
+def test_c_backend_rl_mode_toggle_and_input_isolation(tmp_path: Path) -> None:
+    sim = LocalSimulator(flash_path=tmp_path / "rl_toggle.bin", seed=33)
+    assert sim.get_state().rl_mode is False
+
+    st = sim.set_rl_mode(True)
+    assert st.rl_mode is True
+    assert bool(st.flags & 0x04)
+
+    sim.reset(level=1)
+    # Control commands (PAUSE/RESUME) still work in RL mode
+    st_paused = sim.handle_command(ControlCmd.PAUSE_RESUME)
+    assert st_paused.status == GameStatus.PAUSED
+    assert st_paused.rl_mode is True
+    st_running = sim.handle_command(ControlCmd.PAUSE_RESUME)
+    assert st_running.status == GameStatus.RUNNING
+
+    # Step under RL mode (does not crash and obeys game physics)
+    st_after, _, _, _ = sim.step(int(KeyMask.LEFT | KeyMask.FIRE), dt_s=0.06)
+    assert st_after.rl_mode is True
+
+    # Toggle back via ControlCmd.SET_RL_MODE arg=2 -> manual movement works deterministically
+    st_off = sim.handle_command(ControlCmd.SET_RL_MODE, arg=2)
+    assert st_off.rl_mode is False
+    px_before = sim.get_state().player_xy[0]
+    sim.step(int(KeyMask.LEFT), dt_s=0.04)
+    if px_before > 0:
+        assert sim.get_state().player_xy[0] == px_before - 1
